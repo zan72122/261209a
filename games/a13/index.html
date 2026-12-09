@@ -1,0 +1,1630 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="theme-color" content="#5a3d22">
+<title>おはじき</title>
+<style>
+  html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#5a3d22;
+    touch-action:none;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none;
+    -webkit-tap-highlight-color:transparent;overscroll-behavior:none}
+  canvas{position:fixed;left:0;top:0;display:block;touch-action:none;outline:none}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+'use strict';
+(function () {
+// =====================================================================
+//  おはじき一はじき置き  (games/a13)
+//  床に散らばったガラスのおはじきを、指でピンとはじいて紙の模様へ寄せる。
+//  画面には文字・数字・記号を一切出さない。
+// =====================================================================
+
+const TAU = Math.PI * 2;
+const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
+const lerp = (a, b, t) => a + (b - a) * t;
+const smooth = (a, b, x) => { const t = clamp((x - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); };
+const rnd = (a, b) => (b === undefined ? Math.random() * a : a + Math.random() * (b - a));
+const hyp = Math.hypot;
+const easeOut = t => 1 - (1 - t) * (1 - t);
+const easeInOut = t => (t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2);
+function angDiff(a, b) { let d = a - b; while (d > Math.PI) d -= TAU; while (d < -Math.PI) d += TAU; return d; }
+function mulberry(seed) {
+  return function () {
+    seed |= 0; seed = (seed + 0x6D2B79F5) | 0;
+    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+const rgba = (c, a) => `rgba(${c[0] | 0},${c[1] | 0},${c[2] | 0},${a})`;
+const mixc = (a, b, t) => [lerp(a[0], b[0], t), lerp(a[1], b[1], t), lerp(a[2], b[2], t)];
+const WHITE = [255, 255, 255], BLACK = [0, 0, 0];
+function mk(w, h) { const c = document.createElement('canvas'); c.width = Math.max(1, Math.ceil(w)); c.height = Math.max(1, Math.ceil(h)); return c; }
+
+// ---------- value noise ----------
+const PERM = new Uint8Array(512);
+(function () {
+  const r = mulberry(91731); const p = [];
+  for (let i = 0; i < 256; i++) p[i] = i;
+  for (let i = 255; i > 0; i--) { const j = Math.floor(r() * (i + 1)); const t = p[i]; p[i] = p[j]; p[j] = t; }
+  for (let i = 0; i < 512; i++) PERM[i] = p[i & 255];
+})();
+function vn(x, y) {
+  const xi = Math.floor(x), yi = Math.floor(y);
+  const xf = x - xi, yf = y - yi;
+  const X = xi & 255, Y = yi & 255;
+  const a = PERM[PERM[X] + Y], b = PERM[PERM[X + 1] + Y], c = PERM[PERM[X] + Y + 1], d = PERM[PERM[X + 1] + Y + 1];
+  const u = xf * xf * (3 - 2 * xf), v = yf * yf * (3 - 2 * yf);
+  return (a + (b - a) * u + (c - a) * v + (a - b - c + d) * u * v) / 255;
+}
+function fbm(x, y, o) { let s = 0, a = 0.5, f = 1, n = 0; for (let i = 0; i < o; i++) { s += a * vn(x * f, y * f); n += a; a *= 0.5; f *= 2.03; } return s / n; }
+const h1 = i => PERM[(i * 7 + 13) & 255] / 255;
+const h2 = (i, j) => PERM[(PERM[(i * 3 + 5) & 255] + (j & 255)) & 511] / 255;
+
+// =====================================================================
+//  色と模様
+// =====================================================================
+const COLORS = {
+  pink:   { glass: [255, 92, 150],  crayon: [228, 64, 124] },
+  yellow: { glass: [255, 196, 30],  crayon: [236, 168, 18] },
+  green:  { glass: [58, 196, 100],  crayon: [44, 146, 62] },
+  blue:   { glass: [74, 154, 255],  crayon: [44, 100, 210] },
+  purple: { glass: [150, 84, 234],  crayon: [112, 62, 190] },
+  amber:  { glass: [236, 128, 36],  crayon: [186, 100, 28] },
+};
+
+function defFlower() {
+  const s = []; const cy = -2.3;
+  s.push([0, cy, 'yellow']);
+  for (let k = 0; k < 6; k++) { const a = -Math.PI / 2 + k * Math.PI / 3; s.push([2.3 * Math.cos(a), cy + 2.3 * Math.sin(a), 'pink']); }
+  s.push([0, 2.3, 'green'], [0, 4.6, 'green'], [-1.99, 3.45, 'green'], [1.99, 1.15, 'green']);
+  return { slots: s, deco: [] };
+}
+function defButterfly() {
+  return {
+    slots: [
+      [0, -2.3, 'amber'], [0, 0, 'amber'], [0, 2.3, 'amber'],
+      [-2.3, -1.6, 'blue'], [-4.2, -3.0, 'blue'], [-4.4, -0.5, 'blue'],
+      [2.3, -1.6, 'blue'], [4.2, -3.0, 'blue'], [4.4, -0.5, 'blue'],
+      [-2.3, 1.7, 'pink'], [-3.7, 3.6, 'pink'], [2.3, 1.7, 'pink'], [3.7, 3.6, 'pink'],
+    ],
+    deco: [
+      { col: [78, 54, 40], w: 0.11, pts: [[-0.3, -3.3], [-0.7, -4.3], [-1.4, -5.05], [-2.05, -4.95], [-2.05, -4.45], [-1.6, -4.4]] },
+      { col: [78, 54, 40], w: 0.11, pts: [[0.3, -3.3], [0.7, -4.3], [1.4, -5.05], [2.05, -4.95], [2.05, -4.45], [1.6, -4.4]] },
+    ],
+  };
+}
+function defGrapes() {
+  const s = [];
+  const rows = [[-3.0, [-3.45, -1.15, 1.15, 3.45]], [-1.008, [-2.3, 0, 2.3]], [0.984, [-1.15, 1.15]], [2.976, [0]]];
+  for (const [y, xs] of rows) for (const x of xs) s.push([x, y, 'purple']);
+  s.push([-2.2, -5.4, 'green'], [2.6, -5.2, 'green']);
+  return {
+    slots: s,
+    deco: [
+      { col: [112, 76, 46], w: 0.16, pts: [[0.05, -4.05], [0.15, -4.9], [0.4, -5.8], [0.85, -6.45]] },
+      { col: [70, 140, 60], w: 0.07, pts: [[0.35, -5.5], [1.0, -6.1], [1.5, -6.0], [1.45, -5.6], [1.15, -5.65]] },
+    ],
+  };
+}
+function buildPattern(def) {
+  let x0 = 1e9, x1 = -1e9, y0 = 1e9, y1 = -1e9;
+  for (const [x, y] of def.slots) { x0 = Math.min(x0, x - 1); x1 = Math.max(x1, x + 1); y0 = Math.min(y0, y - 1); y1 = Math.max(y1, y + 1); }
+  for (const d of def.deco) for (const [x, y] of d.pts) { x0 = Math.min(x0, x - 0.3); x1 = Math.max(x1, x + 0.3); y0 = Math.min(y0, y - 0.3); y1 = Math.max(y1, y + 0.3); }
+  const ox = (x0 + x1) / 2, oy = (y0 + y1) / 2;
+  return {
+    slots: def.slots.map(([x, y, c]) => ({ px: x - ox, py: y - oy, color: c })),
+    deco: def.deco.map(d => ({ col: d.col, w: d.w, pts: d.pts.map(([x, y]) => [x - ox, y - oy]) })),
+    pw: (x1 - x0) + 2.3, ph: (y1 - y0) + 2.3,
+  };
+}
+const PATS = [buildPattern(defFlower()), buildPattern(defButterfly()), buildPattern(defGrapes())];
+
+// =====================================================================
+//  音（すべてその場で合成）
+// =====================================================================
+const SND = (function () {
+  let ac = null, master = null, noiseBuf = null, slideGain = null, slideFilt = null;
+  let lastClink = 0;
+  function init() {
+    if (ac) return;
+    const AC = window.AudioContext || window.webkitAudioContext; if (!AC) return;
+    try { ac = new AC(); } catch (e) { ac = null; return; }
+    master = ac.createGain(); master.gain.value = 0.8;
+    const comp = ac.createDynamicsCompressor();
+    comp.threshold.value = -14; comp.ratio.value = 4;
+    master.connect(comp); comp.connect(ac.destination);
+    noiseBuf = ac.createBuffer(1, ac.sampleRate * 2, ac.sampleRate);
+    const d = noiseBuf.getChannelData(0); for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+    const src = ac.createBufferSource(); src.buffer = noiseBuf; src.loop = true;
+    slideFilt = ac.createBiquadFilter(); slideFilt.type = 'bandpass'; slideFilt.frequency.value = 1500; slideFilt.Q.value = 0.7;
+    const hp = ac.createBiquadFilter(); hp.type = 'highpass'; hp.frequency.value = 500;
+    slideGain = ac.createGain(); slideGain.gain.value = 0;
+    src.connect(slideFilt); slideFilt.connect(hp); hp.connect(slideGain); slideGain.connect(master); src.start();
+  }
+  function unlock() { init(); if (ac && ac.state === 'suspended') ac.resume(); }
+  const ok = () => ac && ac.state === 'running';
+  function env(g, t, a, peak, dur) {
+    g.gain.setValueAtTime(0.0001, t); g.gain.linearRampToValueAtTime(peak, t + a);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + a + dur);
+  }
+  function osc(type, f, t, a, peak, dur, f2) {
+    const o = ac.createOscillator(); const g = ac.createGain();
+    o.type = type; o.frequency.setValueAtTime(f, t);
+    if (f2) o.frequency.exponentialRampToValueAtTime(f2, t + a + dur);
+    env(g, t, a, peak, dur); o.connect(g); g.connect(master); o.start(t); o.stop(t + a + dur + 0.05);
+  }
+  function noise(t, dur, peak, type, freq, q) {
+    const s = ac.createBufferSource(); s.buffer = noiseBuf;
+    const f = ac.createBiquadFilter(); f.type = type; f.frequency.value = freq; f.Q.value = q || 1;
+    const g = ac.createGain(); env(g, t, 0.002, peak, dur);
+    s.connect(f); f.connect(g); g.connect(master); s.start(t, Math.random()); s.stop(t + dur + 0.05);
+  }
+  function bell(freq, vol, delay) {
+    if (!ok()) return; const t = ac.currentTime + (delay || 0); vol = vol || 0.16;
+    osc('sine', freq, t, 0.004, vol, 1.6);
+    osc('sine', freq * 2.756, t, 0.002, vol * 0.32, 0.6);
+    osc('sine', freq * 5.404, t, 0.001, vol * 0.12, 0.25);
+    osc('triangle', freq * 0.5, t, 0.01, vol * 0.12, 0.9);
+  }
+  function flick(s) {
+    if (!ok()) return; const t = ac.currentTime;
+    noise(t, 0.025, 0.22 + 0.15 * s, 'highpass', 3000, 0.7);
+    osc('sine', 2600 + rnd(300), t, 0.001, 0.07, 0.04);
+  }
+  function clink(vol) {
+    if (!ok()) return; const t = ac.currentTime; if (t - lastClink < 0.06) return; lastClink = t;
+    vol = vol || 0.12; const f = rnd(2900, 3400);
+    osc('sine', f, t, 0.001, vol, 0.12); osc('sine', f * 1.53, t, 0.001, vol * 0.6, 0.07); osc('sine', f * 2.41, t, 0.001, vol * 0.35, 0.05);
+    noise(t, 0.012, vol * 1.2, 'highpass', 4000, 0.8);
+  }
+  function thock() {
+    if (!ok()) return; const t = ac.currentTime;
+    noise(t, 0.035, 0.25, 'bandpass', 900, 1.4);
+    osc('sine', 1250, t, 0.002, 0.12, 0.07, 950);
+    osc('sine', 3100, t, 0.001, 0.05, 0.05);
+  }
+  function tink(freq) { if (!ok()) return; bell(freq * 2, 0.06); }
+  function poff() { if (!ok()) return; const t = ac.currentTime; osc('sine', 230, t, 0.005, 0.07, 0.14, 160); noise(t, 0.05, 0.04, 'lowpass', 600, 0.7); }
+  function swell() {
+    if (!ok()) return; const t = ac.currentTime;
+    [261.63, 329.63, 392.0, 523.25, 659.25].forEach((f, i) => {
+      const o = ac.createOscillator(), g = ac.createGain(); o.type = 'sine'; o.frequency.value = f;
+      g.gain.setValueAtTime(0.0001, t); g.gain.linearRampToValueAtTime(0.045 - i * 0.005, t + 1.4 + i * 0.1);
+      g.gain.exponentialRampToValueAtTime(0.0001, t + 5.0);
+      o.connect(g); g.connect(master); o.start(t); o.stop(t + 5.1);
+    });
+    for (let i = 0; i < 7; i++) bell(1046.5 * Math.pow(2, [0, 4, 7, 12, 9, 16, 19][i] / 12), 0.04, 0.5 + i * 0.22);
+  }
+  function chirp(delay) {
+    if (!ok()) return; const t0 = ac.currentTime + (delay || 0);
+    const n = 2 + Math.floor(rnd(3)); const base = rnd(3200, 4300);
+    for (let i = 0; i < n; i++) {
+      const t = t0 + i * rnd(0.09, 0.14); const o = ac.createOscillator(), g = ac.createGain(); o.type = 'sine';
+      o.frequency.setValueAtTime(base * 0.8, t); o.frequency.exponentialRampToValueAtTime(base * 1.25, t + 0.04);
+      o.frequency.exponentialRampToValueAtTime(base * 0.95, t + 0.08);
+      g.gain.setValueAtTime(0.0001, t); g.gain.linearRampToValueAtTime(0.022, t + 0.01); g.gain.exponentialRampToValueAtTime(0.0001, t + 0.09);
+      o.connect(g); g.connect(master); o.start(t); o.stop(t + 0.12);
+    }
+  }
+  function setSlide(v) {
+    if (!ac || !slideGain) return;
+    slideGain.gain.setTargetAtTime(Math.min(0.16, v), ac.currentTime, 0.04);
+    slideFilt.frequency.setTargetAtTime(1100 + Math.min(1, v * 6) * 900, ac.currentTime, 0.05);
+  }
+  return { unlock, bell, flick, clink, thock, tink, poff, swell, chirp, setSlide, ok };
+})();
+const SCALE = [0, 2, 4, 7, 9, 12, 14, 16, 19, 21, 24, 26, 28, 31, 33];
+const noteF = i => 523.25 * Math.pow(2, SCALE[i % SCALE.length] / 12);
+
+// =====================================================================
+//  画面とレイヤー
+// =====================================================================
+const cvs = document.getElementById('c');
+const ctx = cvs.getContext('2d');
+let W = 0, H = 0, DPR = 1, R = 24, CX = 0, CY = 0, BX = 8, BY = 8;
+let floorTex = null, sceneDim = null, sceneSun = null, sceneTmp = null, bgLayer = null, maskLayer = null;
+let patchTpl = null, vignette = null, leafSprites = [], aoSprite = null;
+const colorSprites = {}; // shadow + caustic per color
+let sceneDirty = true;
+const PATCH = { a: -0.13, sh: 0.42, hu: 9, hv: 12, mu: 0, mw: 0.75, ox: 0, oy: 0 };
+let leaves = [];
+
+function sx(x) { return CX + x * R; }
+function sy(y) { return CY + y * R; }
+
+function layout() {
+  W = Math.max(200, window.innerWidth); H = Math.max(200, window.innerHeight);
+  DPR = Math.min(window.devicePixelRatio || 1, 2);
+  const maxPix = 3.6e6;
+  if (W * H * DPR * DPR > maxPix) DPR = Math.max(1, Math.sqrt(maxPix / (W * H)));
+  let pw = 0, ph = 0, n = 0;
+  for (const P of PATS) { pw = Math.max(pw, P.pw); ph = Math.max(ph, P.ph); n = Math.max(n, P.slots.length); }
+  // 模様のまわりを一周できる通り道を、画面の端とのあいだに必ず残す
+  let ax = 0, ay = 0;
+  for (const P of PATS) for (const q of P.slots) { ax = Math.max(ax, Math.abs(q.px)); ay = Math.max(ay, Math.abs(q.py)); }
+  const r1 = Math.min(W / (pw + 1.0), H / (ph + 1.0), W / (2 * (ax + 3.55)), H / (2 * (ay + 3.55)));
+  const r2 = Math.sqrt(0.74 * W * H / (pw * ph + n * 11));
+  R = clamp(Math.min(r1, r2, 50), 10, 50);
+  CX = W / 2; CY = H / 2;
+  BX = W / (2 * R) - 1.15; BY = H / (2 * R) - 1.15;
+  cvs.width = Math.round(W * DPR); cvs.height = Math.round(H * DPR);
+  cvs.style.width = W + 'px'; cvs.style.height = H + 'px';
+  const dw = cvs.width, dh = cvs.height;
+  sceneDim = mk(dw, dh); sceneSun = mk(dw, dh); sceneTmp = mk(dw, dh); bgLayer = mk(dw, dh); maskLayer = mk(dw, dh);
+  genFloor();
+  genVignette();
+  genPatch();
+  genLeaves();
+  genShadowSprites();
+  for (const p of (G.allPieces ? G.allPieces() : [])) p.spr = null;
+  for (const pp of [G.paper, G.peek && G.peek.paper, G.oldPaper, G.trans && G.trans.newPaper]) if (pp) pp.sprite = makePaperSprite(pp.pat);
+  initMotes();
+  sceneDirty = true;
+}
+
+// ---------- 木の床 ----------
+function genFloor() {
+  const ts = (W * H * DPR * DPR <= 2.2e6) ? DPR : Math.max(1, Math.sqrt(2.2e6 / (W * H)));
+  const tw = Math.ceil(W * ts), th = Math.ceil(H * ts);
+  const cv = mk(tw, th), c = cv.getContext('2d');
+  const img = c.createImageData(tw, th); const d = img.data;
+  const PW = 8.4, BL = 44;
+  const inv = 1 / (R * ts);
+  const pxR = R * ts;
+  for (let py = 0; py < th; py++) {
+    const Y = (py - th / 2) * inv + 0.37;
+    const jf = (Y + 420) / PW; const j = Math.floor(jf); const v = (jf - j) * PW;
+    const vpx = v * pxR, vpx2 = (PW - v) * pxR;
+    const off = h1(j) * BL;
+    for (let px = 0; px < tw; px++) {
+      const X = (px - tw / 2) * inv;
+      const bu = (X + off + 2000) / BL; const bi = Math.floor(bu); const u = (bu - bi) * BL;
+      const sd = h2(j, bi), sd2 = h2(bi + 31, j + 7);
+      const Xb = X + sd * 300, Yb = Y + sd2 * 200; // 板ごとにちがう木
+      const warp = fbm(Xb * 0.028, Yb * 0.22, 3);
+      const band = fbm(Xb * 0.01, Yb * 1.3, 3);       // 長手方向の色むら
+      let g;
+      if (sd < 0.58) {
+        // 板目（山形の木目）
+        const vc = PW * (0.2 + 0.6 * sd2); const dv = v - vc + (warp - 0.5) * 1.6;
+        g = dv * dv * 0.26 - (u - BL * (0.25 + 0.5 * sd)) * 0.055 * (sd2 > 0.5 ? 1 : -1) + warp * 1.4;
+      } else {
+        // 柾目（まっすぐな木目）
+        g = v * (1.6 + sd2) + warp * 3.2 + band * 1.5;
+      }
+      g += fbm(Xb * 0.07, Yb * 0.9, 2) * 0.5;
+      const ring = g - Math.floor(g);
+      const late = ring * ring * ring * ring;
+      const pn = vn(Xb * 0.55, Yb * 14);
+      const pore = smooth(0.66, 0.9, pn);
+      const fib = vn(Xb * 2.4, Yb * 38) - 0.5;
+      const tone = (band - 0.5) * 0.26 + (warp - 0.5) * 0.1 + (sd - 0.5) * 0.16;
+      let r = 198, gg = 147, b = 92;
+      r *= 1 + tone; gg *= 1 + tone * 1.1; b *= 1 + tone * 1.2;
+      // 晩材は少し濃く、赤みがかる
+      r = lerp(r, r * 0.82, late * 0.6); gg = lerp(gg, gg * 0.73, late * 0.6); b = lerp(b, b * 0.64, late * 0.6);
+      let br = 1 - 0.16 * pore + 0.06 * fib;
+      if (vpx < 1.0 || vpx2 < 0.8 || u * pxR < 0.9) br *= 0.45;
+      else if (vpx < 2.4) br *= 1.04;
+      else if (vpx2 < 2.2) br *= 0.94;
+      const i = (py * tw + px) * 4;
+      d[i] = clamp(r * br, 0, 255); d[i + 1] = clamp(gg * br, 0, 255); d[i + 2] = clamp(b * br, 0, 255); d[i + 3] = 255;
+    }
+  }
+  c.putImageData(img, 0, 0);
+  // ニスのうすいつや（ゆるやかな明暗）
+  c.globalCompositeOperation = 'soft-light';
+  const g2 = c.createLinearGradient(0, 0, tw, th);
+  g2.addColorStop(0, 'rgba(255,255,255,0.25)'); g2.addColorStop(0.5, 'rgba(128,128,128,0)'); g2.addColorStop(1, 'rgba(0,0,0,0.18)');
+  c.fillStyle = g2; c.fillRect(0, 0, tw, th);
+  c.globalCompositeOperation = 'source-over';
+  floorTex = cv;
+}
+
+function genVignette() {
+  vignette = mk(256, 256); const c = vignette.getContext('2d');
+  const g = c.createRadialGradient(128, 128, 40, 128, 128, 182);
+  g.addColorStop(0, '#fff'); g.addColorStop(0.6, '#f4f1ee'); g.addColorStop(1, '#a89d94');
+  c.fillStyle = g; c.fillRect(0, 0, 256, 256);
+}
+
+// ---------- 窓から差す日だまりの形 ----------
+function genPatch() {
+  let pwMax = 0, phMax = 0;
+  for (const P of PATS) { pwMax = Math.max(pwMax, P.pw); phMax = Math.max(phMax, P.ph); }
+  PATCH.hu = Math.max(pwMax / 2 + 4.2, W / R * 0.42);
+  PATCH.hv = Math.max(phMax / 2 + 2.6, H / R * 0.4);
+  PATCH.mu = -0.15 * PATCH.hu;
+  PATCH.ox = CX + 1.4 * R; PATCH.oy = CY - 0.6 * R;
+  const ms = 0.5; // half resolution
+  const tw = Math.ceil(W * DPR * ms), th = Math.ceil(H * DPR * ms);
+  const sharp = mk(tw, th); const c = sharp.getContext('2d');
+  const sc = DPR * ms, ca = Math.cos(PATCH.a), sa = Math.sin(PATCH.a);
+  c.setTransform(R * ca * sc, R * sa * sc, R * (ca * PATCH.sh - sa) * sc, R * (sa * PATCH.sh + ca) * sc, PATCH.ox * sc, PATCH.oy * sc);
+  c.fillStyle = '#fff';
+  const hu = PATCH.hu, hv = PATCH.hv, mu = PATCH.mu, mw = PATCH.mw;
+  c.fillRect(-hu, -hv, (mu - mw / 2) + hu, 2 * hv);
+  c.fillRect(mu + mw / 2, -hv, hu - (mu + mw / 2), 2 * hv);
+  // 窓の外の手すりの細い影
+  c.globalCompositeOperation = 'destination-out';
+  c.fillStyle = 'rgba(0,0,0,0.55)';
+  c.fillRect(-hu, -hv * 0.18, 2 * hu, 0.16);
+  c.fillRect(-hu, hv * 0.55, 2 * hu, 0.1);
+  c.globalCompositeOperation = 'source-over';
+  c.setTransform(1, 0, 0, 1, 0, 0);
+  patchTpl = mk(tw, th); const c2 = patchTpl.getContext('2d');
+  c2.shadowColor = '#fff'; c2.shadowBlur = Math.max(2, 0.55 * R * sc); c2.shadowOffsetX = tw + 50;
+  c2.drawImage(sharp, -tw - 50, 0);
+  c2.shadowColor = 'transparent';
+  // leaves positions (local patch coordinates)
+  const r = mulberry(77);
+  leaves = [];
+  for (let i = 0; i < 13; i++) {
+    const u = lerp(-hu * 0.95, hu * 0.9, r());
+    const v = lerp(-hv * 1.0, -hv * 0.05, Math.pow(r(), 0.8));
+    leaves.push({ u, v, s: lerp(1.8, 3.6, r()), a: lerp(0.35, 0.62, r()), ph: r() * TAU, k: i % 3 });
+  }
+  leaves.push({ u: -hu * 0.75, v: hv * 0.3, s: 3.4, a: 0.4, ph: 1.3, k: 1 });
+  leaves.push({ u: hu * 0.6, v: hv * 0.1, s: 2.4, a: 0.32, ph: 2.6, k: 2 });
+}
+function patchLocalToScreen(u, v) {
+  const ca = Math.cos(PATCH.a), sa = Math.sin(PATCH.a);
+  const up = u + PATCH.sh * v;
+  return [PATCH.ox + R * (ca * up - sa * v), PATCH.oy + R * (sa * up + ca * v)];
+}
+function genLeaves() {
+  leafSprites = [];
+  const ms = 0.5;
+  for (let k = 0; k < 3; k++) {
+    const r = mulberry(300 + k * 17);
+    const S = Math.ceil(4 * R * DPR * ms);
+    const sharp = mk(S, S), c = sharp.getContext('2d');
+    c.translate(S / 2, S / 2); c.fillStyle = '#000';
+    const n = 9 + Math.floor(r() * 6);
+    for (let i = 0; i < n; i++) {
+      const a = r() * TAU, d = Math.sqrt(r()) * S * 0.2;
+      c.save(); c.translate(Math.cos(a) * d, Math.sin(a) * d); c.rotate(r() * TAU);
+      const L = S * lerp(0.09, 0.15, r()), Wd = L * lerp(0.55, 0.8, r());
+      c.beginPath(); c.ellipse(0, 0, L, Wd, 0, 0, TAU); c.fill();
+      c.restore();
+    }
+    const out = mk(S, S), c2 = out.getContext('2d');
+    c2.shadowColor = '#000'; c2.shadowBlur = Math.max(3, S * 0.07); c2.shadowOffsetX = S + 40;
+    c2.drawImage(sharp, -S - 40, 0);
+    leafSprites.push(out);
+  }
+}
+
+function blurredDisc(size, rad, color, blur, ox, oy) {
+  const cv = mk(size, size), c = cv.getContext('2d');
+  c.shadowColor = color; c.shadowBlur = blur; c.shadowOffsetX = size * 2; c.shadowOffsetY = 0;
+  c.fillStyle = '#000'; c.beginPath(); c.arc(size / 2 - size * 2 + (ox || 0), size / 2 + (oy || 0), rad, 0, TAU); c.fill();
+  return cv;
+}
+function genShadowSprites() {
+  const r = R * DPR;
+  aoSprite = blurredDisc(Math.ceil(r * 3.2), r * 0.96, 'rgba(34,20,8,0.62)', r * 0.16);
+  for (const k in COLORS) {
+    const base = COLORS[k].glass;
+    const sh = blurredDisc(Math.ceil(r * 3.2), r * 1.0, rgba(mixc(base, [30, 14, 0], 0.62), 0.58), r * 0.1);
+    const S = Math.ceil(r * 2.4), cs = mk(S, S), c = cs.getContext('2d');
+    const g = c.createRadialGradient(S / 2, S / 2, 0, S / 2, S / 2, S / 2);
+    g.addColorStop(0, rgba(mixc(base, WHITE, 0.75), 0.95));
+    g.addColorStop(0.28, rgba(mixc(base, WHITE, 0.35), 0.75));
+    g.addColorStop(0.6, rgba(base, 0.28));
+    g.addColorStop(1, rgba(base, 0));
+    c.fillStyle = g; c.fillRect(0, 0, S, S);
+    colorSprites[k] = { shadow: sh, caustic: cs };
+  }
+}
+
+// ---------- 画用紙（クレヨンで模様を描いた紙） ----------
+function makePaperSprite(pat) {
+  const pad = 0.6;
+  const wpx = (pat.pw + pad * 2) * R * DPR, hpx = (pat.ph + pad * 2) * R * DPR;
+  const cv = mk(wpx, hpx), c = cv.getContext('2d');
+  const k = R * DPR;
+  const rr = mulberry(Math.floor(pat.pw * 1000 + pat.ph * 10));
+  c.setTransform(k, 0, 0, k, cv.width / 2, cv.height / 2);
+  const hw = pat.pw / 2, hh = pat.ph / 2;
+  // 紙
+  const g = c.createLinearGradient(-hw, -hh, hw, hh);
+  g.addColorStop(0, '#fbf8f1'); g.addColorStop(0.55, '#f6f1e6'); g.addColorStop(1, '#ede6d6');
+  c.fillStyle = g; c.fillRect(-hw, -hh, pat.pw, pat.ph);
+  // 繊維
+  for (let i = 0; i < pat.pw * pat.ph * 9; i++) {
+    const x = lerp(-hw, hw, rr()), y = lerp(-hh, hh, rr()), a = rr() * TAU, l = lerp(0.05, 0.22, rr());
+    c.strokeStyle = rr() < 0.5 ? 'rgba(120,100,70,0.05)' : 'rgba(255,255,255,0.18)';
+    c.lineWidth = 0.012; c.beginPath(); c.moveTo(x, y); c.lineTo(x + Math.cos(a) * l, y + Math.sin(a) * l); c.stroke();
+  }
+  // 端のかげり・角の反り
+  c.strokeStyle = 'rgba(120,100,70,0.12)'; c.lineWidth = 0.05; c.strokeRect(-hw + 0.025, -hh + 0.025, pat.pw - 0.05, pat.ph - 0.05);
+  const cg = c.createRadialGradient(hw, hh, 0, hw, hh, 3.2);
+  cg.addColorStop(0, 'rgba(255,255,255,0.35)'); cg.addColorStop(0.5, 'rgba(255,255,255,0.08)'); cg.addColorStop(1, 'rgba(255,255,255,0)');
+  c.fillStyle = cg; c.fillRect(hw - 3.2, hh - 3.2, 3.2, 3.2);
+  // クレヨン層
+  const cl = mk(cv.width, cv.height), cc = cl.getContext('2d');
+  cc.setTransform(k, 0, 0, k, cv.width / 2, cv.height / 2);
+  cc.lineCap = 'round'; cc.lineJoin = 'round';
+  for (const d of pat.deco) crayonLine(cc, d.pts, d.col, d.w, rr);
+  for (const s of pat.slots) crayonCircle(cc, s.px, s.py, 1.12, COLORS[s.color].crayon, rr);
+  // ろうのざらつき
+  cc.setTransform(1, 0, 0, 1, 0, 0);
+  cc.globalCompositeOperation = 'destination-out';
+  const nSpeck = Math.floor(cv.width * cv.height / 60);
+  for (let i = 0; i < nSpeck; i++) {
+    cc.fillStyle = `rgba(0,0,0,${0.25 + rr() * 0.6})`;
+    const s = rr() * 1.6 * DPR + 0.4; cc.fillRect(rr() * cv.width, rr() * cv.height, s, s * 0.7);
+  }
+  cc.globalCompositeOperation = 'source-over';
+  c.setTransform(1, 0, 0, 1, 0, 0);
+  c.globalCompositeOperation = 'multiply';
+  c.drawImage(cl, 0, 0);
+  c.globalCompositeOperation = 'source-over';
+  return { cv, pad, wpx: cv.width, hpx: cv.height };
+}
+function crayonCircle(c, x, y, rad, col, rr) {
+  // 中を薄くぐりぐり塗る
+  c.save(); c.beginPath(); c.arc(x, y, rad * 0.97, 0, TAU); c.clip();
+  c.strokeStyle = rgba(col, 0.26); c.lineWidth = 0.08;
+  const ang = -0.7 + rr() * 0.3; const ca = Math.cos(ang), sa = Math.sin(ang);
+  c.beginPath();
+  for (let i = -6; i <= 6; i++) {
+    const o = i * 0.19; const L = 1.25;
+    const x0 = x + ca * -L - sa * o, y0 = y + sa * -L + ca * o;
+    const x1 = x + ca * L - sa * (o + 0.09), y1 = y + sa * L + ca * (o + 0.09);
+    if (i === -6) c.moveTo(x0, y0); else c.lineTo(x0, y0);
+    c.lineTo(x1, y1);
+  }
+  c.stroke(); c.restore();
+  // ふち
+  for (let pass = 0; pass < 3; pass++) {
+    c.strokeStyle = rgba(col, 0.72 - pass * 0.12); c.lineWidth = 0.11 - pass * 0.02;
+    c.beginPath();
+    const a0 = rr() * TAU, sweep = TAU * lerp(1.04, 1.12, rr()); const n = 48;
+    const wob = rr() * 10;
+    for (let i = 0; i <= n; i++) {
+      const a = a0 + sweep * i / n;
+      const rad2 = rad + 0.05 * Math.sin(a * 2 + wob) + 0.03 * Math.sin(a * 5 + wob * 2) + pass * 0.025 + (i / n) * 0.05;
+      const px = x + Math.cos(a) * rad2, py = y + Math.sin(a) * rad2;
+      if (i === 0) c.moveTo(px, py); else c.lineTo(px, py);
+    }
+    c.stroke();
+  }
+}
+function crayonLine(c, pts, col, w, rr) {
+  for (let pass = 0; pass < 3; pass++) {
+    c.strokeStyle = rgba(col, 0.6 - pass * 0.12); c.lineWidth = w * (1 - pass * 0.2);
+    c.beginPath();
+    const j = () => (rr() - 0.5) * 0.06;
+    c.moveTo(pts[0][0] + j(), pts[0][1] + j());
+    for (let i = 1; i < pts.length - 1; i++) {
+      const mx = (pts[i][0] + pts[i + 1][0]) / 2, my = (pts[i][1] + pts[i + 1][1]) / 2;
+      c.quadraticCurveTo(pts[i][0] + j(), pts[i][1] + j(), mx, my);
+    }
+    const L = pts[pts.length - 1]; c.lineTo(L[0] + j(), L[1] + j());
+    c.stroke();
+  }
+}
+function paperToWorld(paper, px, py) {
+  const ca = Math.cos(paper.ang), sa = Math.sin(paper.ang);
+  return [paper.x + ca * px - sa * py, paper.y + sa * px + ca * py];
+}
+function insidePaper(paper, x, y, m) {
+  const ca = Math.cos(-paper.ang), sa = Math.sin(-paper.ang);
+  const dx = x - paper.x, dy = y - paper.y;
+  const u = ca * dx - sa * dy, v = sa * dx + ca * dy;
+  return Math.abs(u) < paper.pat.pw / 2 + m && Math.abs(v) < paper.pat.ph / 2 + m;
+}
+function drawPaper(c, paper, shadowMode, alpha) {
+  const spr = paper.sprite; if (!spr) return;
+  const w = spr.wpx / DPR, h = spr.hpx / DPR;
+  c.save();
+  c.translate(sx(paper.x), sy(paper.y)); c.rotate(paper.ang);
+  const lift = paper.lift || 0;
+  if (shadowMode === 'ao') {
+    c.fillStyle = `rgba(40,24,10,${0.16 + lift * 0.1})`;
+    c.shadowColor = 'rgba(40,24,10,0.35)'; c.shadowBlur = R * DPR * (0.25 + lift * 0.6);
+    c.fillRect(-paper.pat.pw * R / 2 + 0.03 * R, -paper.pat.ph * R / 2 + 0.06 * R, paper.pat.pw * R, paper.pat.ph * R);
+  } else if (shadowMode === 'sun') {
+    c.rotate(-paper.ang);
+    c.fillStyle = 'rgba(40,24,10,0.30)';
+    c.shadowColor = 'rgba(40,24,10,0.4)'; c.shadowBlur = R * DPR * (0.12 + lift * 0.5);
+    const ox = R * (0.1 + lift * 0.6), oy = R * (0.14 + lift * 0.8);
+    c.rotate(paper.ang);
+    const ca = Math.cos(-paper.ang), sa = Math.sin(-paper.ang);
+    c.fillRect(-paper.pat.pw * R / 2 + (ca * ox - sa * oy), -paper.pat.ph * R / 2 + (sa * ox + ca * oy), paper.pat.pw * R, paper.pat.ph * R);
+  }
+  c.shadowColor = 'transparent'; c.shadowBlur = 0;
+  c.globalAlpha = alpha === undefined ? 1 : alpha;
+  c.drawImage(spr.cv, -w / 2, -h / 2, w, h);
+  if (shadowMode === 'sun') {
+    // 明るい日なたでも、紙が真っ白に飛ばないように
+    c.globalCompositeOperation = 'multiply'; c.fillStyle = 'rgb(196,196,198)';
+    c.fillRect(-paper.pat.pw * R / 2, -paper.pat.ph * R / 2, paper.pat.pw * R, paper.pat.ph * R);
+    c.globalCompositeOperation = 'source-over';
+  }
+  c.restore();
+}
+
+// =====================================================================
+//  ゲームの状態
+// =====================================================================
+const G = {
+  time: 0, patIdx: 0, paper: null, slots: [], pieces: [],
+  sunStart: -1, sunT: 0, completeT: -1, peek: null, trans: null, oldPaper: null, oldPieces: [],
+  lastInput: 0, nextHint: 9, sched: [], sparkles: [], motes: [], settledCount: 0,
+  nextBird: 0, glintedBySun: new Set(),
+  allPieces() { return this.pieces.concat(this.oldPieces); },
+};
+window.__ohajiki = G;
+
+function schedule(dt, fn) { G.sched.push({ t: G.time + dt, fn }); }
+
+let pieceSeed = 1;
+function newPiece(color) {
+  const r = Math.random();
+  return {
+    color, style: r < 0.55 ? 'swirl' : (r < 0.8 ? 'clear' : 'bubbly'), seed: pieceSeed++ * 7919 + Math.floor(Math.random() * 1000),
+    x: 0, y: 0, ox: 0, oy: 0, rot: Math.random() * TAU, slot: null, settled: false, motion: null,
+    flicks: 0, slotFlicks: 0, held: null, hx: 0, hy: 0, glint: 0, wob: 0, wobPh: 0, pulse: 0, spr: null, entering: false,
+  };
+}
+
+function setupPattern(idx, paperPose, entryDelay) {
+  const pat = PATS[idx];
+  const paper = paperPose || { x: 0, y: 0, ang: 0 };
+  paper.pat = pat; paper.sprite = paper.sprite || makePaperSprite(pat);
+  paper.ang = paper.ang === undefined ? 0 : paper.ang;
+  G.paper = paper; G.patIdx = idx;
+  G.slots = pat.slots.map((s, i) => {
+    const [x, y] = paperToWorld(paper, s.px, s.py);
+    return { i, x, y, px: s.px, py: s.py, color: s.color, filled: null, reservedBy: null, glow: 0 };
+  });
+  G.pieces = [];
+  const order = G.slots.map(s => s.color);
+  for (let i = order.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); const t = order[i]; order[i] = order[j]; order[j] = t; }
+  const pos = scatterPositions(order.length, []);
+  order.forEach((col, i) => {
+    const p = newPiece(col); const q = pos[i];
+    p.x = q.x; p.y = q.y;
+    // 画面の外からすべり込む
+    const dl = q.x + BX + 1.15, dr = BX + 1.15 - q.x, dt = q.y + BY + 1.15, db = BY + 1.15 - q.y;
+    const m = Math.min(dl, dr, dt, db);
+    let fx = q.x, fy = q.y; const ex = 2.6 + rnd(1.5);
+    if (m === dl) fx = -BX - 1.15 - ex; else if (m === dr) fx = BX + 1.15 + ex; else if (m === dt) fy = -BY - 1.15 - ex; else fy = BY + 1.15 + ex;
+    fx += rnd(-1, 1); fy += rnd(-1, 1);
+    p.x = fx; p.y = fy; p.entering = true;
+    startMotion(p, q.x, q.y, false, false, (entryDelay || 0) + 0.15 + i * 0.12);
+    G.pieces.push(p);
+  });
+  G.settledCount = 0; G.completeT = -1;
+  sceneDirty = true;
+}
+function scatterPositions(n, existing) {
+  const pts = existing.slice();
+  const res = [];
+  for (let i = 0; i < n; i++) {
+    let best = null, bestScore = -1e9;
+    for (let k = 0; k < 400; k++) {
+      const x = rnd(-BX, BX), y = rnd(-BY, BY);
+      let dmin = 99; for (const q of pts) dmin = Math.min(dmin, hyp(x - q.x, y - q.y));
+      let ds = 99; for (const s of G.slots) ds = Math.min(ds, hyp(x - s.x, y - s.y));
+      const onPaper = G.paper && insidePaper(G.paper, x, y, 0.6);
+      let score = Math.min(dmin, 4.2) + Math.min(ds, 4) * 0.5 - (onPaper ? 3 : 0);
+      if (ds < 2.7) score -= 20; if (dmin < 2.4) score -= 20;
+      if (score > bestScore) { bestScore = score; best = { x, y }; }
+    }
+    pts.push(best); res.push(best);
+  }
+  return res;
+}
+
+// =====================================================================
+//  模様に入れる順番の判定（閉じこめられて入れない穴を作らない）
+// =====================================================================
+const RAYN = 144, RAYL = 30, CLR = 1.96;
+function reachable(idx, occ, slots) {
+  const s = slots[idx];
+  for (let k = 0; k < RAYN; k++) {
+    const a = k * TAU / RAYN, ux = Math.cos(a), uy = Math.sin(a);
+    let ok = true;
+    for (let j = 0; j < slots.length; j++) {
+      if (j === idx || !occ[j]) continue;
+      const o = slots[j]; const dx = o.x - s.x, dy = o.y - s.y;
+      let t = dx * ux + dy * uy; if (t < 0) t = 0; if (t > RAYL) t = RAYL;
+      const ex = dx - t * ux, ey = dy - t * uy;
+      if (ex * ex + ey * ey < CLR * CLR) { ok = false; break; }
+    }
+    if (ok) return true;
+  }
+  return false;
+}
+function completable(occ, slots) {
+  const rem = occ.map(() => true);
+  const free = []; for (let i = 0; i < slots.length; i++) if (!occ[i]) free.push(i);
+  let progress = true;
+  while (free.length && progress) {
+    progress = false;
+    for (let k = free.length - 1; k >= 0; k--) {
+      const f = free[k];
+      if (reachable(f, rem, slots)) { rem[f] = false; free.splice(k, 1); progress = true; }
+    }
+  }
+  return free.length === 0;
+}
+// 「もう入った」＋「いま入りに行っている」場所を埋まっているとみなして、
+// そこへ入れても残りがすべて入れられるかを確かめる
+function eligibleSlots(p, allowSteal) {
+  const slots = G.slots;
+  const occ = slots.map(s => !!s.filled || !!(s.reservedBy && s.reservedBy !== p && s.reservedBy.motion && s.reservedBy.motion.final));
+  const out = [];
+  for (const s of slots) {
+    if (occ[s.i] || s.color !== p.color) continue;
+    if (!allowSteal && s.reservedBy && s.reservedBy !== p) continue;
+    if (!reachable(s.i, occ, slots)) continue;
+    const o2 = occ.slice(); o2[s.i] = true;
+    if (!completable(o2, slots)) continue;
+    out.push(s);
+  }
+  return out;
+}
+function assignSlot(p, dir) {
+  const prev = p.slot;
+  if (prev && !prev.filled && prev.reservedBy === p) prev.reservedBy = null;
+  p.slot = null;
+  let el = eligibleSlots(p, false);
+  if (!el.length) el = eligibleSlots(p, true);
+  if (!el.length) { p.slotFlicks = 0; return null; }
+  let best = null, bs = 1e9;
+  for (const s of el) {
+    const dx = s.x - p.x, dy = s.y - p.y, d = hyp(dx, dy) + 0.01;
+    let sc = d;
+    if (dir) { const cos = (dx * dir.x + dy * dir.y) / d; sc *= 1 + 0.55 * (1 - cos); }
+    if (s === prev) sc *= 0.72;
+    if (sc < bs) { bs = sc; best = s; }
+  }
+  if (best !== prev) p.slotFlicks = 0;
+  if (best.reservedBy && best.reservedBy !== p) best.reservedBy.slot = null;
+  best.reservedBy = p; p.slot = best;
+  return best;
+}
+
+// =====================================================================
+//  はじいた後の行き先（少しずつ寄せる）
+// =====================================================================
+function obstaclesFor(p) {
+  const obs = [];
+  for (const q of G.pieces) {
+    if (q === p) continue;
+    if (q.settled) obs.push([q.slot.x, q.slot.y]);
+    else { obs.push([q.x, q.y]); if (q.motion) obs.push([q.motion.tx, q.motion.ty]); }
+  }
+  return obs;
+}
+function segClear(ax, ay, bx, by, obs, clr) {
+  const dx = bx - ax, dy = by - ay, L2 = dx * dx + dy * dy || 1e-9;
+  for (const o of obs) {
+    let t = ((o[0] - ax) * dx + (o[1] - ay) * dy) / L2; t = t < 0 ? 0 : t > 1 ? 1 : t;
+    const ex = ax + dx * t - o[0], ey = ay + dy * t - o[1];
+    if (ex * ex + ey * ey < clr * clr) return false;
+  }
+  return true;
+}
+function pointClear(x, y, obs, clr) { for (const o of obs) if ((x - o[0]) ** 2 + (y - o[1]) ** 2 < clr * clr) return false; return true; }
+function freeSlotClear(x, y, clr, except) {
+  for (const s of G.slots) { if (s.filled || s === except) continue; if ((x - s.x) ** 2 + (y - s.y) ** 2 < clr * clr) return false; }
+  return true;
+}
+const inBounds = (x, y) => Math.abs(x) <= BX && Math.abs(y) <= BY;
+
+// ---- 床の上の道のり（ほかのおはじきをよけて回りこむ） ----
+const GC = 0.5;
+function distField(p, obs) {
+  const nx = Math.floor(2 * BX / GC) + 1, ny = Math.floor(2 * BY / GC) + 1, N = nx * ny;
+  const blocked = new Uint8Array(N);
+  const c2 = (CLR + 0.02) * (CLR + 0.02);
+  for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) {
+    const x = -BX + i * GC, y = -BY + j * GC;
+    for (const o of obs) { const dx = x - o[0], dy = y - o[1]; if (dx * dx + dy * dy < c2) { blocked[j * nx + i] = 1; break; } }
+  }
+  const dist = new Float64Array(N).fill(Infinity), prev = new Int32Array(N).fill(-1);
+  // 出発点：見通せる近くのあいたマス
+  const heap = [];
+  const push = (d, k) => { heap.push([d, k]); let i = heap.length - 1; while (i > 0) { const pa = (i - 1) >> 1; if (heap[pa][0] <= heap[i][0]) break; const t = heap[pa]; heap[pa] = heap[i]; heap[i] = t; i = pa; } };
+  const pop = () => { const top = heap[0], last = heap.pop(); if (heap.length) { heap[0] = last; let i = 0; for (;;) { const l = 2 * i + 1, r = l + 1; let m = i; if (l < heap.length && heap[l][0] < heap[m][0]) m = l; if (r < heap.length && heap[r][0] < heap[m][0]) m = r; if (m === i) break; const t = heap[m]; heap[m] = heap[i]; heap[i] = t; i = m; } } return top; };
+  const ci = Math.round((p.x + BX) / GC), cj = Math.round((p.y + BY) / GC);
+  for (let dj = -3; dj <= 3; dj++) for (let di = -3; di <= 3; di++) {
+    const i = ci + di, j = cj + dj; if (i < 0 || j < 0 || i >= nx || j >= ny) continue;
+    const k = j * nx + i; if (blocked[k]) continue;
+    const x = -BX + i * GC, y = -BY + j * GC; const d = hyp(x - p.x, y - p.y);
+    if (d > 1.6 || !segClear(p.x, p.y, x, y, obs, CLR)) continue;
+    if (d < dist[k]) { dist[k] = d; push(d, k); }
+  }
+  const nb = [[1, 0, 1], [-1, 0, 1], [0, 1, 1], [0, -1, 1], [1, 1, 1.4142], [1, -1, 1.4142], [-1, 1, 1.4142], [-1, -1, 1.4142]];
+  while (heap.length) {
+    const [d, k] = pop(); if (d > dist[k]) continue;
+    const i = k % nx, j = (k / nx) | 0;
+    for (const [di, dj, w] of nb) {
+      const i2 = i + di, j2 = j + dj; if (i2 < 0 || j2 < 0 || i2 >= nx || j2 >= ny) continue;
+      const k2 = j2 * nx + i2; if (blocked[k2]) continue;
+      if (di && dj && (blocked[j * nx + i2] || blocked[j2 * nx + i])) continue;
+      const nd = d + w * GC; if (nd < dist[k2]) { dist[k2] = nd; prev[k2] = k; push(nd, k2); }
+    }
+  }
+  return { nx, ny, dist, prev, blocked };
+}
+// ある地点までの道のり（その地点から見通せる近くのマスを使う）
+function fieldAt(F, x, y, obs) {
+  const ci = Math.round((x + BX) / GC), cj = Math.round((y + BY) / GC);
+  let best = Infinity, bk = -1;
+  for (let dj = -3; dj <= 3; dj++) for (let di = -3; di <= 3; di++) {
+    const i = ci + di, j = cj + dj; if (i < 0 || j < 0 || i >= F.nx || j >= F.ny) continue;
+    const k = j * F.nx + i; if (!(F.dist[k] < Infinity)) continue;
+    const cx = -BX + i * GC, cy = -BY + j * GC; const d = hyp(cx - x, cy - y);
+    if (d > 1.6) continue;
+    const tot = F.dist[k] + d; if (tot >= best) continue;
+    if (!segClear(cx, cy, x, y, obs, CLR)) continue;
+    best = tot; bk = k;
+  }
+  return { d: best, k: bk };
+}
+function pathTo(F, k, x, y, p) {
+  const pts = [[x, y]];
+  while (k >= 0) { pts.push([-BX + (k % F.nx) * GC, -BY + ((k / F.nx) | 0) * GC]); k = F.prev[k]; }
+  pts.push([p.x, p.y]);
+  return pts.reverse();
+}
+function findApproach(S, p, obs, F) {
+  let best = null, bs = 1e9;
+  for (let k = 0; k < RAYN; k++) {
+    const a = k * TAU / RAYN, ux = Math.cos(a), uy = Math.sin(a);
+    if (!segClear(S.x, S.y, S.x + ux * 6.5, S.y + uy * 6.5, obs, CLR)) continue;
+    for (let q = 3.0; q <= 6.5; q += 0.5) {
+      const qx = S.x + ux * q, qy = S.y + uy * q;
+      if (!inBounds(qx, qy) || !pointClear(qx, qy, obs, 2.15) || !freeSlotClear(qx, qy, 2.3, null)) continue;
+      const fd = fieldAt(F, qx, qy, obs);
+      if (!(fd.d < Infinity)) continue;
+      const sc = fd.d + q * 0.15;
+      if (sc < bs) { bs = sc; best = { x: qx, y: qy, a, k: fd.k }; }
+      break;
+    }
+  }
+  return best;
+}
+function waitPoint(p, obs, F) {
+  // 先に入れるべき色がある時は、模様のそばで待つ
+  let S0 = null, d0 = 1e9;
+  for (const s of G.slots) if (!s.filled && s.color === p.color) { const d = hyp(s.x - p.x, s.y - p.y); if (d < d0) { d0 = d; S0 = s; } }
+  if (!S0) return null;
+  let best = null, bs = 1e9;
+  for (let k = 0; k < 48; k++) {
+    const aa = k * TAU / 48;
+    for (let q = 3.4; q <= 8; q += 0.6) {
+      const x = S0.x + Math.cos(aa) * q, y = S0.y + Math.sin(aa) * q;
+      if (!inBounds(x, y) || !pointClear(x, y, obs, 2.2) || !freeSlotClear(x, y, 2.6, null)) continue;
+      const fd = fieldAt(F, x, y, obs); if (!(fd.d < Infinity)) continue;
+      const sc = fd.d * 0.5 + q;
+      if (sc < bs) { bs = sc; best = { x, y, k: fd.k }; }
+      break;
+    }
+  }
+  return best;
+}
+const validStop = (x, y, obs) => inBounds(x, y) && pointClear(x, y, obs, 2.15) && freeSlotClear(x, y, 2.3, null);
+
+function planMove(p, dir, s) {
+  const obs = obstaclesFor(p).filter(o => hyp(o[0] - p.x, o[1] - p.y) > 1.97);
+  const slot = assignSlot(p, dir);
+  const F = distField(p, obs);
+  let Q = null;
+  if (slot) {
+    const d = hyp(slot.x - p.x, slot.y - p.y);
+    const finalAllowed = d <= 5.4 || p.slotFlicks >= 2;
+    // 最後のひとはじきは、すき間ぎりぎりでもすっと入る
+    if (finalAllowed && segClear(p.x, p.y, slot.x, slot.y, obs, 1.91)) return { x: slot.x, y: slot.y, final: true };
+    Q = findApproach(slot, p, obs, F);
+    if (Q && hyp(Q.x - p.x, Q.y - p.y) < 0.6) return { x: slot.x, y: slot.y, final: true, force: true };
+    if (!Q && finalAllowed) return { x: slot.x, y: slot.y, final: true, force: true };
+  }
+  if (!Q) Q = waitPoint(p, obs, F);
+  if (!Q) return nudge(p, obs);
+  const path = pathTo(F, Q.k, Q.x, Q.y, p);
+  let Lp = 0; for (let i = 1; i < path.length; i++) Lp += hyp(path[i][0] - path[i - 1][0], path[i][1] - path[i - 1][1]);
+  let f = 0.5 + 0.3 * s;
+  if (Lp * (1 - f) < 2.2 || Lp < 4.2) f = 1;
+  const La = Lp * f;
+  // まっすぐ行ける時は、はじいた向きを少し生かす
+  if (f < 1 && dir && segClear(p.x, p.y, Q.x, Q.y, obs, CLR)) {
+    const baseA = Math.atan2(Q.y - p.y, Q.x - p.x);
+    const pref = clamp(angDiff(Math.atan2(dir.y, dir.x), baseA), -0.65, 0.65) * 0.5;
+    for (const k of [1, 0.6, 0.3]) {
+      const th = baseA + pref * k;
+      const x = p.x + Math.cos(th) * La, y = p.y + Math.sin(th) * La;
+      if (validStop(x, y, obs) && segClear(p.x, p.y, x, y, obs, CLR)) return { x, y, final: false };
+    }
+  }
+  // 道のりにそって、見通せるいちばん先まで
+  const cand = [];
+  let acc = 0;
+  for (let i = 1; i < path.length; i++) {
+    const [x0, y0] = path[i - 1], [x1, y1] = path[i]; const seg = hyp(x1 - x0, y1 - y0);
+    const n = Math.max(1, Math.ceil(seg / 0.25));
+    for (let k = 1; k <= n; k++) { const t = k / n; cand.push([x0 + (x1 - x0) * t, y0 + (y1 - y0) * t, acc + seg * t]); }
+    acc += seg;
+  }
+  let best = null, bs = 1e9;
+  for (const [x, y, arc] of cand) {
+    if (arc < 0.8) continue;
+    if (!validStop(x, y, obs) || !segClear(p.x, p.y, x, y, obs, CLR)) continue;
+    const sc = Math.abs(arc - La) + (arc > La ? 0.6 : 0);
+    if (sc < bs) { bs = sc; best = { x, y, final: false }; }
+  }
+  if (best) return best;
+  return nudge(p, obs);
+}
+function nudge(p, obs) {
+  // どこにも行けない時は、ほんの少しだけ動く
+  const a0 = Math.random() * TAU;
+  for (let k = 0; k < 24; k++) {
+    const th = a0 + k * TAU / 24;
+    for (const L of [2.5, 1.6, 0.9]) {
+      const x = p.x + Math.cos(th) * L, y = p.y + Math.sin(th) * L;
+      if (inBounds(x, y) && segClear(p.x, p.y, x, y, obs, CLR) && pointClear(x, y, obs, 2.05) && freeSlotClear(x, y, 2.1, null)) return { x, y, final: false };
+    }
+  }
+  return null;
+}
+
+const DECEL = 26; // radius / s^2
+function startMotion(p, tx, ty, final, force, delay) {
+  const L = hyp(tx - p.x, ty - p.y);
+  const T = Math.max(0.2, Math.sqrt(2 * L / DECEL));
+  p.motion = { fx: p.x, fy: p.y, tx, ty, t: -(delay || 0), T, L, final, force: !!force, spin: (Math.random() < 0.5 ? -1 : 1) * (0.4 + L * 0.18), rot0: p.rot };
+}
+
+function flick(p, dir, s) {
+  p.held = null; p.hx = p.hy = 0;
+  const plan = planMove(p, dir, s);
+  p.flicks++; p.slotFlicks++;
+  SND.flick(s);
+  if (!plan) { p.wob = 1; p.wobPh = 0; SND.clink(0.05); return; }
+  startMotion(p, plan.x, plan.y, plan.final, plan.force, 0);
+  if (dir) p.motion.spin *= (dir.x * (plan.y - p.y) - dir.y * (plan.x - p.x)) > 0 ? 1 : -1;
+}
+
+function settle(p) {
+  const s = p.slot;
+  p.settled = true; p.motion = null; p.x = s.x; p.y = s.y; s.filled = p; s.reservedBy = null;
+  p.pulse = 1; s.glow = 1;
+  G.settledCount++;
+  SND.thock();
+  SND.bell(noteF(G.settledCount - 1), 0.13, 0.03);
+  addSparkle(s.x - 0.45, s.y - 0.5, 0.9, COLORS[p.color].glass);
+  if (G.sunStart < 0) G.sunStart = G.time + 0.55; // 最初の一つが入ったら、日が差す
+  if (G.slots.every(q => q.filled)) onComplete();
+}
+
+function onComplete() {
+  G.completeT = G.time;
+  const order = G.slots.slice().sort((a, b) => (a.y - b.y) || (a.x - b.x));
+  order.forEach((s, i) => schedule(0.7 + i * 0.13, () => {
+    if (!s.filled) return; s.filled.glint = 1; s.glow = 1;
+    addSparkle(s.x - 0.4, s.y - 0.5, 1.0, COLORS[s.color].glass);
+    SND.bell(noteF(i + 2), 0.1);
+  }));
+  schedule(0.9 + order.length * 0.13, () => { SND.swell(); for (const s of G.slots) s.glow = 1.4; });
+  schedule(4.2 + order.length * 0.13, showPeek);
+}
+
+// ---------- 次の紙（ちらっと見えて、さわると入れかわる） ----------
+function showPeek() {
+  if (G.peek || G.trans) return;
+  const idx = (G.patIdx + 1) % PATS.length; const pat = PATS[idx];
+  const paper = { pat, sprite: makePaperSprite(pat), x: 0, y: 0, ang: 0, lift: 0.4 };
+  const ex = W / (2 * R), ey = H / (2 * R);
+  const tx = ex - pat.pw * 0.12, ty = ey - pat.ph * 0.08;
+  G.peek = { idx, paper, t: 0, fromX: ex + pat.pw * 0.75, fromY: ey + pat.ph * 0.6, tx, ty, angT: -0.42 };
+  paper.x = G.peek.fromX; paper.y = G.peek.fromY; paper.ang = -0.5;
+}
+function peekHit(wx, wy) {
+  const pk = G.peek; if (!pk || pk.t < 0.4) return false;
+  return insidePaper(pk.paper, wx, wy, 1.2);
+}
+function startTransition() {
+  const pk = G.peek; G.peek = null;
+  SND.poff(); SND.chirp(0.1);
+  const old = { paper: G.paper, pieces: G.pieces };
+  const dirx = -0.62, diry = -0.78; const far = Math.max(W, H) / R + 18;
+  G.oldPaper = old.paper; G.oldPieces = old.pieces;
+  for (const p of old.pieces) { p.baseX = p.x; p.baseY = p.y; }
+  old.paper.baseX = old.paper.x; old.paper.baseY = old.paper.y;
+  G.trans = { t: 0, old, offX: dirx * far, offY: diry * far, newPaper: pk.paper, fromX: pk.paper.x, fromY: pk.paper.y, fromA: pk.paper.ang, idx: pk.idx, started: false, toA: rnd(-0.05, 0.05) };
+  G.pieces = []; G.slots = []; G.paper = null;
+}
+function updateTransition(dt) {
+  const T = G.trans; T.t += dt;
+  const a = clamp(T.t / 1.3, 0, 1), ea = a * a * a;
+  const op = G.oldPaper;
+  if (op) { op.x = op.baseX + T.offX * ea; op.y = op.baseY + T.offY * ea; }
+  for (const p of T.old.pieces) { p.x = p.baseX + T.offX * ea; p.y = p.baseY + T.offY * ea; }
+  const b = clamp((T.t - 0.45) / 1.15, 0, 1), eb = easeInOut(b);
+  const np = T.newPaper;
+  np.x = lerp(T.fromX, 0, eb); np.y = lerp(T.fromY, 0, eb); np.ang = lerp(T.fromA, T.toA, eb); np.lift = 0.4 * (1 - eb);
+  sceneDirty = true;
+  if (b >= 1 && !T.started) {
+    T.started = true;
+    np.lift = 0;
+    G.oldPaper = null; G.oldPieces = [];
+    setupPattern(T.idx, np, 0);
+    G.trans = null;
+    G.lastInput = G.time; G.nextHint = G.time + 9;
+  }
+}
+
+// =====================================================================
+//  入力（タップとドラッグだけ）
+// =====================================================================
+const ptrs = new Map();
+function toWorld(e) { return { x: (e.clientX - CX) / R, y: (e.clientY - CY) / R }; }
+function nearestLoose(wx, wy, maxD) {
+  let best = null, bd = maxD;
+  for (const p of G.pieces) {
+    if (p.settled || p.motion || p.held !== null) continue;
+    const d = hyp(p.x - wx, p.y - wy); if (d < bd) { bd = d; best = p; }
+  }
+  return best;
+}
+cvs.addEventListener('pointerdown', e => {
+  e.preventDefault();
+  SND.unlock();
+  try { cvs.setPointerCapture(e.pointerId); } catch (_) { }
+  const w = toWorld(e); const now = performance.now() / 1000;
+  G.lastInput = G.time; G.nextHint = G.time + 9;
+  const st = { id: e.pointerId, x0: e.clientX, y0: e.clientY, t0: now, samples: [{ x: e.clientX, y: e.clientY, t: now }], piece: null, mode: 'free' };
+  ptrs.set(e.pointerId, st);
+  if (G.trans) { st.mode = 'none'; return; }
+  if (G.peek && peekHit(w.x, w.y)) { st.mode = 'none'; startTransition(); return; }
+  const p = nearestLoose(w.x, w.y, 2.5);
+  if (p) { st.piece = p; st.mode = 'hold'; p.held = e.pointerId; return; }
+  // 置いたおはじきにさわると、ちいさく鳴る
+  for (const q of G.pieces) {
+    if (q.settled && hyp(q.x - w.x, q.y - w.y) < 1.25) {
+      q.wob = 1; q.wobPh = 0; q.glint = Math.max(q.glint, 0.8);
+      SND.tink(noteF(G.slots.indexOf(q.slot) % 8)); st.mode = 'none'; return;
+    }
+  }
+  // 床：ほこりがふわっと舞い、近くのおはじきがきらっと光る
+  stirMotes(e.clientX, e.clientY);
+  SND.poff();
+  const near = nearestLoose(w.x, w.y, 99); if (near) near.glint = 1;
+}, { passive: false });
+cvs.addEventListener('pointermove', e => {
+  const st = ptrs.get(e.pointerId); if (!st) return;
+  e.preventDefault();
+  const now = performance.now() / 1000;
+  st.samples.push({ x: e.clientX, y: e.clientY, t: now });
+  while (st.samples.length > 2 && now - st.samples[0].t > 0.14) st.samples.shift();
+  if (st.mode === 'hold' && st.piece) {
+    const dx = (e.clientX - st.x0) / R, dy = (e.clientY - st.y0) / R; const d = hyp(dx, dy) || 1;
+    const k = Math.min(0.22, d * 0.12) / d; st.piece.hx = dx * k; st.piece.hy = dy * k;
+  } else if (st.mode === 'free') {
+    // 指でなでるように通り過ぎても、はじける
+    const sm = st.samples; if (sm.length < 2) return;
+    const a = sm[0], b = sm[sm.length - 1]; const dt = Math.max(0.016, b.t - a.t);
+    const vx = (b.x - a.x) / dt / R, vy = (b.y - a.y) / dt / R; const sp = hyp(vx, vy);
+    if (sp < 7) return;
+    const w = toWorld(e); const p = nearestLoose(w.x, w.y, 1.6);
+    if (p) { st.mode = 'none'; G.lastInput = G.time; flick(p, { x: vx / sp, y: vy / sp }, clamp((sp - 5) / 34, 0.2, 1)); }
+    else if (Math.random() < 0.3) stirMotes(e.clientX, e.clientY, 0.4);
+  }
+}, { passive: false });
+function endPtr(e, cancel) {
+  const st = ptrs.get(e.pointerId); if (!st) return;
+  ptrs.delete(e.pointerId);
+  if (st.mode !== 'hold' || !st.piece) return;
+  const p = st.piece; if (p.held !== e.pointerId) return;
+  const now = performance.now() / 1000;
+  st.samples.push({ x: e.clientX, y: e.clientY, t: now });
+  const tx = (e.clientX - st.x0) / R, ty = (e.clientY - st.y0) / R; const tl = hyp(tx, ty);
+  const sm = st.samples.filter(q => now - q.t < 0.1);
+  let vx = 0, vy = 0;
+  if (sm.length >= 2) { const a = sm[0], b = sm[sm.length - 1]; const dt = Math.max(0.016, b.t - a.t); vx = (b.x - a.x) / dt / R; vy = (b.y - a.y) / dt / R; }
+  const sp = hyp(vx, vy);
+  let dir = null, s = 0.42;
+  if (tl > 0.35 || sp > 6) {
+    if (sp > 2.5) dir = { x: vx / sp, y: vy / sp }; else dir = { x: tx / tl, y: ty / tl };
+    s = clamp((sp - 4) / 30, 0.18, 1);
+  }
+  G.lastInput = G.time;
+  flick(p, dir, s);
+}
+cvs.addEventListener('pointerup', e => { e.preventDefault(); endPtr(e, false); }, { passive: false });
+cvs.addEventListener('pointercancel', e => endPtr(e, true));
+cvs.addEventListener('contextmenu', e => e.preventDefault());
+document.addEventListener('gesturestart', e => e.preventDefault());
+document.addEventListener('touchmove', e => e.preventDefault(), { passive: false });
+document.addEventListener('dblclick', e => e.preventDefault());
+// iPhone / iPad では指を離した時に音の再生が許可されることがある
+document.addEventListener('touchend', () => SND.unlock(), { passive: true });
+document.addEventListener('click', () => SND.unlock());
+
+// =====================================================================
+//  光の中のほこり・きらめき
+// =====================================================================
+function initMotes() {
+  G.motes = [];
+  const n = Math.round(clamp(W * H / 9000, 40, 110));
+  for (let i = 0; i < n; i++) G.motes.push({ x: rnd(W), y: rnd(H), vx: rnd(-4, 4), vy: rnd(-4, 4), s: rnd(0.5, 1.6), ph: rnd(TAU), f: rnd(0.6, 1.8) });
+}
+function stirMotes(x, y, k) {
+  k = k || 1;
+  for (const m of G.motes) {
+    const dx = m.x - x, dy = m.y - y, d = hyp(dx, dy) + 1;
+    if (d < R * 5) { const f = (1 - d / (R * 5)) * 90 * k; m.vx += dx / d * f; m.vy += dy / d * f - 10 * k; }
+  }
+}
+function addSparkle(x, y, size, col, delay) { G.sparkles.push({ x, y, size, col: col || WHITE, t: -(delay || 0), life: 0.9 }); }
+
+// =====================================================================
+//  光の計算
+// =====================================================================
+function sunAmount() {
+  if (G.sunStart < 0 || G.time < G.sunStart) return 0;
+  const t = G.time - G.sunStart;
+  const base = smooth(0, 1.6, t);
+  const flick = 0.94 + 0.06 * (fbm(G.time * 0.12, 3.7, 2) * 2 - 0.4);
+  return base * clamp(flick, 0.85, 1.02);
+}
+function sweepEdge() {
+  if (G.sunStart < 0) return -1;
+  const t = G.time - G.sunStart;
+  return lerp(-0.25, 1.35, smooth(0, 2.6, t));
+}
+function leafPos(L, t) {
+  const gust = 0.5 * Math.pow(Math.max(0, Math.sin(t * 0.11 + 1.0)), 6) * Math.sin(t * 2.7 + L.ph);
+  const du = Math.sin(t * 0.8 + L.ph) * 0.28 + Math.sin(t * 2.1 + L.ph * 1.7) * 0.07 + gust;
+  const dv = Math.sin(t * 0.63 + L.ph * 1.3) * 0.16;
+  return patchLocalToScreen(L.u + du, L.v + dv);
+}
+function curtainU(t) { return -PATCH.hu + 2.4 + Math.sin(t * 0.37) * 0.7 + Math.sin(t * 0.91 + 1) * 0.25; }
+function patchFactor(px, py) {
+  const ca = Math.cos(PATCH.a), sa = Math.sin(PATCH.a);
+  const dx = (px - PATCH.ox) / R, dy = (py - PATCH.oy) / R;
+  const up = ca * dx + sa * dy, v = -sa * dx + ca * dy, u = up - PATCH.sh * v;
+  const e = 0.55;
+  let f = smooth(-PATCH.hu - e, -PATCH.hu + e, u) * (1 - smooth(PATCH.hu - e, PATCH.hu + e, u)) *
+    smooth(-PATCH.hv - e, -PATCH.hv + e, v) * (1 - smooth(PATCH.hv - e, PATCH.hv + e, v));
+  const m = Math.abs(u - PATCH.mu); f *= 0.15 + 0.85 * smooth(PATCH.mw / 2 - 0.3, PATCH.mw / 2 + 0.3, m);
+  if (u < curtainU(G.time)) f *= 0.72;
+  for (const L of leaves) {
+    const [lx, ly] = leafPos(L, G.time);
+    const d2 = ((px - lx) ** 2 + (py - ly) ** 2) / ((L.s * R * 0.42) ** 2);
+    if (d2 < 6) f *= 1 - L.a * 0.8 * Math.exp(-d2 * 1.2);
+  }
+  const se = sweepEdge();
+  if (se < 1.3) { const pr = (px / W * 0.5 + py / H * 0.5); f *= 1 - smooth(se - 0.1, se + 0.06, pr); }
+  return f;
+}
+
+// =====================================================================
+//  描画
+// =====================================================================
+function composeScene() {
+  const papers = [];
+  if (G.oldPaper) papers.push(G.oldPaper);
+  if (G.trans) papers.push(G.trans.newPaper);
+  else if (G.paper) papers.push(G.paper);
+  // くもりの日の光
+  let c = sceneDim.getContext('2d');
+  c.setTransform(DPR, 0, 0, DPR, 0, 0); c.globalCompositeOperation = 'source-over'; c.globalAlpha = 1;
+  c.drawImage(floorTex, 0, 0, W, H);
+  for (const pp of papers) drawPaper(c, pp, 'ao');
+  c.globalCompositeOperation = 'multiply';
+  c.fillStyle = 'rgb(180,182,192)'; c.fillRect(0, 0, W, H);
+  c.drawImage(vignette, -W * 0.08, -H * 0.08, W * 1.16, H * 1.16);
+  c.globalCompositeOperation = 'source-over';
+  // ひなたの光
+  c = sceneTmp.getContext('2d');
+  c.setTransform(DPR, 0, 0, DPR, 0, 0); c.globalCompositeOperation = 'source-over'; c.globalAlpha = 1;
+  c.drawImage(floorTex, 0, 0, W, H);
+  for (const pp of papers) drawPaper(c, pp, 'sun');
+  const s = sceneSun.getContext('2d');
+  s.setTransform(1, 0, 0, 1, 0, 0); s.globalCompositeOperation = 'source-over'; s.globalAlpha = 1;
+  s.drawImage(sceneTmp, 0, 0);
+  s.globalCompositeOperation = 'lighter'; s.globalAlpha = 0.34; s.drawImage(sceneTmp, 0, 0);
+  s.globalAlpha = 1; s.globalCompositeOperation = 'multiply';
+  s.fillStyle = 'rgb(255,238,212)'; s.fillRect(0, 0, sceneSun.width, sceneSun.height);
+  s.globalCompositeOperation = 'source-over';
+  sceneDirty = false;
+}
+
+function buildMask(t) {
+  const m = maskLayer.getContext('2d');
+  m.setTransform(1, 0, 0, 1, 0, 0); m.globalCompositeOperation = 'source-over'; m.globalAlpha = 1;
+  m.clearRect(0, 0, maskLayer.width, maskLayer.height);
+  const drift = Math.sin(t * 0.05) * 0.15 * R * DPR;
+  m.drawImage(patchTpl, drift, 0, maskLayer.width, maskLayer.height);
+  m.setTransform(DPR, 0, 0, DPR, 0, 0);
+  m.globalCompositeOperation = 'destination-out';
+  // レースのカーテンの影（ゆれる）
+  {
+    const ca = Math.cos(PATCH.a), sa = Math.sin(PATCH.a);
+    m.save();
+    m.setTransform(R * ca * DPR, R * sa * DPR, R * (ca * PATCH.sh - sa) * DPR, R * (sa * PATCH.sh + ca) * DPR, PATCH.ox * DPR, PATCH.oy * DPR);
+    const cu = curtainU(t); const u0 = -PATCH.hu - 1;
+    const g = m.createLinearGradient(u0, 0, cu + 0.8, 0);
+    const folds = 7;
+    for (let i = 0; i <= folds; i++) {
+      const k = i / folds; const wv = 0.22 + 0.1 * Math.sin(i * 2.1 + t * 0.6);
+      g.addColorStop(k * 0.86, `rgba(0,0,0,${wv})`);
+    }
+    g.addColorStop(1, 'rgba(0,0,0,0)');
+    m.fillStyle = g; m.fillRect(u0, -PATCH.hv - 1, cu + 0.8 - u0, PATCH.hv * 2 + 2);
+    m.restore();
+  }
+  // 木の葉の影（風でゆれる）
+  for (const L of leaves) {
+    const [lx, ly] = leafPos(L, t);
+    const spr = leafSprites[L.k]; const sz = L.s * R;
+    m.globalAlpha = L.a;
+    m.save(); m.translate(lx, ly); m.rotate(L.ph + Math.sin(t * 0.7 + L.ph) * 0.08);
+    m.drawImage(spr, -sz / 2, -sz / 2, sz, sz); m.restore();
+  }
+  m.globalAlpha = 1;
+  // 雲が切れて、光がさーっと広がる
+  const se = sweepEdge();
+  if (se < 1.3) {
+    m.globalCompositeOperation = 'destination-in';
+    m.setTransform(W * DPR, 0, 0, H * DPR, 0, 0);
+    const g = m.createLinearGradient(0, 0, 1, 1);
+    for (let i = 0; i <= 24; i++) { const pr = i / 24; g.addColorStop(pr, `rgba(0,0,0,${(1 - smooth(se - 0.1, se + 0.06, pr)).toFixed(3)})`); }
+    m.fillStyle = g; m.fillRect(0, 0, 1, 1);
+  }
+  m.setTransform(1, 0, 0, 1, 0, 0);
+  m.globalCompositeOperation = 'source-in';
+  m.drawImage(sceneSun, 0, 0);
+  m.globalCompositeOperation = 'source-over';
+}
+
+function getSprites(p) {
+  if (p.spr) return p.spr;
+  const r = R * DPR, S = Math.ceil(r * 2.6), c0 = S / 2;
+  const rand = mulberry(p.seed);
+  const base = COLORS[p.color].glass;
+  const lightC = mixc(base, WHITE, 0.55), darkC = mixc(base, BLACK, 0.45);
+  const circ = (c, rad) => { c.beginPath(); c.arc(c0, c0, rad, 0, TAU); };
+  // 色ガラス（乗算）
+  const tint = mk(S, S); let c = tint.getContext('2d');
+  let g = c.createRadialGradient(c0 - r * 0.12, c0 - r * 0.16, r * 0.05, c0, c0, r);
+  g.addColorStop(0, rgba(mixc(base, WHITE, 0.5), 1));
+  g.addColorStop(0.7, rgba(mixc(base, WHITE, 0.3), 1));
+  g.addColorStop(0.9, rgba(mixc(base, WHITE, 0.05), 1));
+  g.addColorStop(1, rgba(mixc(base, BLACK, 0.25), 1));
+  c.fillStyle = g; circ(c, r); c.fill();
+  // 中の模様（回る）
+  const body = mk(S, S); c = body.getContext('2d');
+  c.save(); circ(c, r * 0.985); c.clip();
+  g = c.createRadialGradient(c0, c0, 0, c0, c0, r);
+  g.addColorStop(0, rgba(lightC, 0.05)); g.addColorStop(0.78, rgba(base, 0.08)); g.addColorStop(1, rgba(base, 0.3));
+  c.fillStyle = g; c.fillRect(0, 0, S, S);
+  if (p.style === 'swirl') {
+    // 交わらない、なめらかな一本の帯（マーブル模様）
+    const a0 = rand() * TAU, ca = Math.cos(a0), sa = Math.sin(a0), nx = -sa, ny = ca;
+    const curv = (rand() < 0.5 ? -1 : 1) * lerp(0.35, 0.8, rand());
+    const off = (rand() - 0.5) * 0.5 * r;
+    const twoTone = rand() < 0.45;
+    const strands = 5;
+    for (let k = 0; k < strands; k++) {
+      const o = (k - (strands - 1) / 2) * r * 0.075;
+      const white = !twoTone || k % 2 === 0;
+      const col = white ? [255, 255, 255] : mixc(base, WHITE, 0.55);
+      c.strokeStyle = rgba(col, lerp(0.22, 0.5, rand()));
+      c.lineWidth = r * lerp(0.04, 0.1, rand()); c.lineCap = 'round'; c.lineJoin = 'round';
+      c.shadowColor = rgba(col, 0.6); c.shadowBlur = r * 0.06;
+      c.beginPath();
+      const ph = rand() * TAU;
+      for (let i = 0; i <= 26; i++) {
+        const t = -1.15 + 2.3 * i / 26;
+        const bend = curv * r * (1 - t * t) * 0.55 + Math.sin(t * 3 + ph) * r * 0.03;
+        const fan = o * (1 + 0.35 * t);
+        const x = c0 + ca * t * r + nx * (off + bend + fan), y = c0 + sa * t * r + ny * (off + bend + fan);
+        if (i === 0) c.moveTo(x, y); else c.lineTo(x, y);
+      }
+      c.stroke();
+    }
+    c.shadowColor = 'transparent'; c.shadowBlur = 0;
+  }
+  const nb = p.style === 'bubbly' ? 9 : 2 + Math.floor(rand() * 3);
+  for (let i = 0; i < nb; i++) {
+    const a = rand() * TAU, d = Math.sqrt(rand()) * r * 0.75, br = r * lerp(0.025, p.style === 'bubbly' ? 0.08 : 0.05, rand());
+    const bx = c0 + Math.cos(a) * d, by = c0 + Math.sin(a) * d;
+    c.strokeStyle = 'rgba(255,255,255,0.45)'; c.lineWidth = Math.max(0.6, br * 0.35);
+    c.beginPath(); c.arc(bx, by, br, 0, TAU); c.stroke();
+    c.fillStyle = 'rgba(255,255,255,0.7)'; c.beginPath(); c.arc(bx - br * 0.35, by - br * 0.35, br * 0.3, 0, TAU); c.fill();
+  }
+  c.restore();
+  // 光（向きは固定）
+  function lightLayer(sun) {
+    const cv = mk(S, S), c = cv.getContext('2d');
+    // 平らな面＋丸くけずれたふち
+    let g = c.createRadialGradient(c0, c0, r * 0.7, c0, c0, r);
+    g.addColorStop(0, rgba(base, 0));
+    g.addColorStop(0.5, rgba(base, 0.05));
+    g.addColorStop(0.62, rgba(mixc(base, WHITE, sun ? 0.45 : 0.25), sun ? 0.42 : 0.24));
+    g.addColorStop(0.8, rgba(base, sun ? 0.5 : 0.42));
+    g.addColorStop(1, rgba(darkC, 0.62));
+    c.fillStyle = g; circ(c, r); c.fill();
+    c.save(); circ(c, r); c.clip();
+    if (sun) {
+      // 光が通りぬけて、反対側のふちが明るく光る
+      g = c.createRadialGradient(c0 + r * 0.52, c0 + r * 0.58, 0, c0 + r * 0.52, c0 + r * 0.58, r * 0.7);
+      g.addColorStop(0, rgba(mixc(base, WHITE, 0.7), 0.95)); g.addColorStop(0.45, rgba(mixc(base, WHITE, 0.3), 0.5)); g.addColorStop(1, rgba(base, 0));
+      c.fillStyle = g; c.fillRect(0, 0, S, S);
+      // 窓のうつりこみ
+      c.save(); c.translate(c0 - r * 0.32, c0 - r * 0.42); c.rotate(-0.62);
+      g = c.createLinearGradient(0, -r * 0.2, 0, r * 0.2);
+      g.addColorStop(0, 'rgba(255,255,255,0)'); g.addColorStop(0.5, 'rgba(255,255,255,0.32)'); g.addColorStop(1, 'rgba(255,255,255,0)');
+      c.fillStyle = g; c.fillRect(-r * 0.42, -r * 0.18, r * 0.84, r * 0.36);
+      c.restore();
+      // 鋭いハイライト
+      g = c.createRadialGradient(c0 - r * 0.5, c0 - r * 0.52, 0, c0 - r * 0.5, c0 - r * 0.52, r * 0.26);
+      g.addColorStop(0, 'rgba(255,255,255,0.9)'); g.addColorStop(0.3, 'rgba(255,255,255,0.4)'); g.addColorStop(1, 'rgba(255,255,255,0)');
+      c.fillStyle = g; c.fillRect(0, 0, S, S);
+      c.fillStyle = 'rgba(255,255,255,1)';
+      c.beginPath(); c.ellipse(c0 - r * 0.47, c0 - r * 0.52, r * 0.13, r * 0.07, -0.7, 0, TAU); c.fill();
+    } else {
+      // 平らな面に映る、くもり空の白いひかり
+      c.save(); c.translate(c0, c0); c.rotate(-0.7);
+      g = c.createLinearGradient(0, -r, 0, r);
+      g.addColorStop(0, 'rgba(236,242,255,0.34)'); g.addColorStop(0.32, 'rgba(236,242,255,0.16)'); g.addColorStop(0.36, 'rgba(236,242,255,0.03)'); g.addColorStop(1, 'rgba(236,242,255,0)');
+      c.fillStyle = g; c.fillRect(-r, -r, 2 * r, 2 * r); c.restore();
+      g = c.createRadialGradient(c0 + r * 0.45, c0 + r * 0.5, 0, c0 + r * 0.45, c0 + r * 0.5, r * 0.6);
+      g.addColorStop(0, rgba(mixc(base, WHITE, 0.45), 0.35)); g.addColorStop(1, rgba(base, 0));
+      c.fillStyle = g; c.fillRect(0, 0, S, S);
+    }
+    // ふちのつや（上側）
+    c.strokeStyle = `rgba(255,255,255,${sun ? 0.8 : 0.42})`; c.lineWidth = r * 0.045;
+    c.beginPath(); c.arc(c0, c0, r * 0.9, Math.PI * 1.02, Math.PI * 1.55); c.stroke();
+    c.strokeStyle = `rgba(255,255,255,${sun ? 0.35 : 0.18})`; c.lineWidth = r * 0.03;
+    c.beginPath(); c.arc(c0, c0, r * 0.9, Math.PI * 0.08, Math.PI * 0.42); c.stroke();
+    c.restore();
+    c.strokeStyle = rgba(mixc(base, BLACK, 0.55), 0.32); c.lineWidth = Math.max(1, r * 0.03);
+    circ(c, r * 0.982); c.stroke();
+    return cv;
+  }
+  p.spr = { S, tint, body, ld: lightLayer(false), ls: lightLayer(true) };
+  return p.spr;
+}
+
+function pieceScreen(p) {
+  let x = p.x + p.ox + p.hx, y = p.y + p.oy + p.hy;
+  return [sx(x), sy(y)];
+}
+function drawShadows(b, list, sunA) {
+  const r = R;
+  for (const p of list) {
+    const [px, py] = pieceScreen(p);
+    if (px < -3 * r || py < -3 * r || px > W + 3 * r || py > H + 3 * r) continue;
+    const sl = sunA * p.sunLocal;
+    const S = aoSprite.width / DPR;
+    b.globalAlpha = 0.6 * (1 - 0.55 * sl) * (p.held !== null ? 0.8 : 1);
+    b.drawImage(aoSprite, px - S / 2 + r * 0.04, py - S / 2 + r * 0.07, S, S);
+    if (sl > 0.01) {
+      const cs = colorSprites[p.color];
+      const ss = cs.shadow.width / DPR;
+      b.globalAlpha = sl * 0.9;
+      b.drawImage(cs.shadow, px - ss / 2 + r * 0.42, py - ss / 2 + r * 0.54, ss, ss);
+      b.globalCompositeOperation = 'lighter';
+      const k = cs.caustic.width / DPR;
+      b.globalAlpha = sl * 0.5;
+      b.drawImage(cs.caustic, px - k / 2 + r * 0.5, py - k / 2 + r * 0.64, k, k);
+      b.globalCompositeOperation = 'source-over';
+    }
+  }
+  b.globalAlpha = 1;
+}
+function drawDisc(c, p, sunA) {
+  const spr = getSprites(p);
+  const [px, py] = pieceScreen(p);
+  if (px < -3 * R || py < -3 * R || px > W + 3 * R || py > H + 3 * R) return;
+  const sl = clamp(sunA * p.sunLocal, 0, 1);
+  const press = p.held !== null ? 0.96 : 1;
+  const pul = p.pulse > 0 ? 1 + 0.06 * Math.sin(p.pulse * Math.PI) : 1;
+  const r = R * press * pul;
+  // ガラス越しに見える床（少し拡大）
+  const m = 1.1, half = r / m;
+  let srcX = (px - half + r * 0.05) * DPR, srcY = (py - half + r * 0.07) * DPR, sw = 2 * half * DPR;
+  srcX = clamp(srcX, 0, bgLayer.width - sw - 1); srcY = clamp(srcY, 0, bgLayer.height - sw - 1);
+  if (sw > 2 && srcX >= 0 && srcY >= 0) {
+    c.save(); c.beginPath(); c.arc(px, py, r * 0.975, 0, TAU); c.clip();
+    c.drawImage(bgLayer, srcX, srcY, sw, sw, px - r, py - r, 2 * r, 2 * r);
+    c.restore();
+  }
+  const S = spr.S / DPR * press * pul;
+  c.globalCompositeOperation = 'multiply';
+  c.drawImage(spr.tint, px - S / 2, py - S / 2, S, S);
+  c.globalCompositeOperation = 'source-over';
+  const wob = p.wob > 0 ? Math.sin(p.wobPh) * 0.25 * p.wob : 0;
+  c.save(); c.translate(px, py); c.rotate(p.rot + wob);
+  c.drawImage(spr.body, -S / 2, -S / 2, S, S); c.restore();
+  if (sl < 0.999) { c.globalAlpha = 1 - sl; c.drawImage(spr.ld, px - S / 2, py - S / 2, S, S); }
+  if (sl > 0.001) { c.globalAlpha = sl; c.drawImage(spr.ls, px - S / 2, py - S / 2, S, S); }
+  c.globalAlpha = 1;
+  // きらっ
+  const gl = Math.max(p.glint, p.hintGlow || 0);
+  if (gl > 0.01) {
+    c.globalCompositeOperation = 'lighter';
+    const gx = px - r * 0.4, gy = py - r * 0.45;
+    const gg = c.createRadialGradient(gx, gy, 0, gx, gy, r * 1.1);
+    gg.addColorStop(0, `rgba(255,255,255,${0.75 * gl})`); gg.addColorStop(0.3, rgba(mixc(COLORS[p.color].glass, WHITE, 0.5), 0.3 * gl)); gg.addColorStop(1, 'rgba(255,255,255,0)');
+    c.fillStyle = gg; c.beginPath(); c.arc(px, py, r * 1.3, 0, TAU); c.fill();
+    c.globalCompositeOperation = 'source-over';
+  }
+}
+function drawSparkles(c) {
+  c.globalCompositeOperation = 'lighter';
+  for (const s of G.sparkles) {
+    if (s.t < 0) continue;
+    const k = s.t / s.life; const a = Math.sin(Math.PI * Math.min(1, k)) * (1 - k * 0.3);
+    if (a <= 0) continue;
+    const x = sx(s.x), y = sy(s.y), L = R * s.size * (0.6 + k * 0.7);
+    const g = c.createRadialGradient(x, y, 0, x, y, L * 0.5);
+    g.addColorStop(0, `rgba(255,255,255,${0.9 * a})`); g.addColorStop(0.4, rgba(mixc(s.col, WHITE, 0.6), 0.35 * a)); g.addColorStop(1, 'rgba(255,255,255,0)');
+    c.fillStyle = g; c.beginPath(); c.arc(x, y, L * 0.5, 0, TAU); c.fill();
+    c.strokeStyle = `rgba(255,255,255,${0.55 * a})`; c.lineWidth = Math.max(1, R * 0.035); c.lineCap = 'round';
+    c.beginPath(); c.moveTo(x - L, y); c.lineTo(x + L, y); c.moveTo(x, y - L * 0.8); c.lineTo(x, y + L * 0.8); c.stroke();
+  }
+  c.globalCompositeOperation = 'source-over';
+}
+function drawMotes(c, sunA) {
+  c.globalCompositeOperation = 'lighter';
+  for (const m of G.motes) {
+    const pf = sunA > 0.01 ? patchFactor(m.x, m.y) : 0;
+    const tw = 0.55 + 0.45 * Math.sin(G.time * m.f * 2 + m.ph);
+    const a = (0.05 + 0.85 * sunA * pf) * tw;
+    if (a < 0.02) continue;
+    c.fillStyle = `rgba(255,${236 + 10 * pf | 0},${200 + 30 * (1 - pf) | 0},${a})`;
+    c.beginPath(); c.arc(m.x, m.y, m.s * (0.7 + 0.5 * sunA * pf), 0, TAU); c.fill();
+  }
+  c.globalCompositeOperation = 'source-over';
+}
+
+function render() {
+  if (sceneDirty) composeScene();
+  const t = G.time;
+  const sunA = sunAmount();
+  const b = bgLayer.getContext('2d');
+  b.setTransform(1, 0, 0, 1, 0, 0); b.globalCompositeOperation = 'source-over'; b.globalAlpha = 1;
+  b.drawImage(sceneDim, 0, 0);
+  b.setTransform(DPR, 0, 0, DPR, 0, 0);
+  // くもり空のやわらかな明るさ（ゆっくり息づく）
+  {
+    const k = 0.07 + 0.035 * Math.sin(t * 0.31) + 0.02 * Math.sin(t * 0.13 + 2);
+    const gx = W * (0.05 + 0.08 * Math.sin(t * 0.05)), gy = H * (0.0 + 0.06 * Math.cos(t * 0.04));
+    const g = b.createRadialGradient(gx, gy, 0, gx, gy, Math.max(W, H) * 1.05);
+    g.addColorStop(0, `rgba(226,234,255,${k * (1 - 0.5 * sunA) + 0.05})`); g.addColorStop(0.55, `rgba(226,234,255,${k * 0.5 * (1 - 0.5 * sunA)})`); g.addColorStop(1, 'rgba(226,234,255,0)');
+    b.globalCompositeOperation = 'screen'; b.fillStyle = g; b.fillRect(0, 0, W, H); b.globalCompositeOperation = 'source-over';
+  }
+  if (sunA > 0.002) {
+    buildMask(t);
+    b.setTransform(1, 0, 0, 1, 0, 0); b.globalAlpha = sunA; b.drawImage(maskLayer, 0, 0); b.globalAlpha = 1;
+    b.setTransform(DPR, 0, 0, DPR, 0, 0);
+  }
+  // 次の紙
+  if (G.peek) {
+    const pp = G.peek.paper;
+    drawPaper(b, pp, 'ao');
+    b.globalCompositeOperation = 'multiply'; b.globalAlpha = 0.5;
+    b.save(); b.translate(sx(pp.x), sy(pp.y)); b.rotate(pp.ang);
+    b.fillStyle = 'rgb(180,182,192)'; b.fillRect(-pp.pat.pw * R / 2, -pp.pat.ph * R / 2, pp.pat.pw * R, pp.pat.ph * R); b.restore();
+    b.globalAlpha = 1; b.globalCompositeOperation = 'source-over';
+  }
+  // 模様の場所のほのかな明かり
+  for (const s of G.slots) {
+    const hg = Math.max(s.glow, s.hint || 0);
+    if (hg < 0.01) continue;
+    const x = sx(s.x), y = sy(s.y);
+    const g = b.createRadialGradient(x, y, 0, x, y, R * 1.8);
+    const col = mixc(COLORS[s.color].glass, WHITE, 0.55);
+    g.addColorStop(0, rgba(col, 0.45 * Math.min(1, hg))); g.addColorStop(1, rgba(col, 0));
+    b.globalCompositeOperation = 'lighter'; b.fillStyle = g; b.beginPath(); b.arc(x, y, R * 1.8, 0, TAU); b.fill();
+    b.globalCompositeOperation = 'source-over';
+  }
+  const all = G.pieces.concat(G.oldPieces);
+  for (const p of all) { const [px, py] = pieceScreen(p); p.sunLocal = sunA > 0.002 ? patchFactor(px, py) : 0; }
+  drawShadows(b, all, sunA);
+  // メイン
+  ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.globalCompositeOperation = 'source-over'; ctx.globalAlpha = 1;
+  ctx.drawImage(bgLayer, 0, 0);
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  const order = all.slice().sort((a, b2) => rank(a) - rank(b2));
+  for (const p of order) drawDisc(ctx, p, sunA);
+  drawMotes(ctx, sunA);
+  drawSparkles(ctx);
+}
+function rank(p) { return p.settled ? 0 : p.held !== null ? 3 : p.motion ? 2 : 1; }
+
+// =====================================================================
+//  更新
+// =====================================================================
+function update(dt) {
+  G.time += dt;
+  const t = G.time;
+  // 予定
+  for (let i = G.sched.length - 1; i >= 0; i--) if (G.sched[i].t <= t) { const f = G.sched[i].fn; G.sched.splice(i, 1); f(); }
+  // 日が差す（最初の一つが入った時、またはしばらくたった時）
+  if (G.sunStart < 0 && t > 24) G.sunStart = t;
+  if (G.sunStart >= 0 && !G.sunFx && t >= G.sunStart) { G.sunFx = true; SND.swell(); G.nextBird = t + 2.5; }
+  if (G.sunStart >= 0 && t >= G.sunStart) {
+    const se = sweepEdge();
+    for (const p of G.pieces) {
+      if (G.glintedBySun.has(p) || t - G.sunStart > 3.2) continue;
+      const [px, py] = pieceScreen(p); const pr = px / W * 0.5 + py / H * 0.5;
+      if (pr < se - 0.02 && patchFactor(px, py) > 0.3) { G.glintedBySun.add(p); p.glint = 1; addSparkle(p.x - 0.42, p.y - 0.48, 0.8, WHITE); if (Math.random() < 0.5) SND.tink(noteF(4 + Math.floor(rnd(6)))); }
+    }
+    if (t > G.nextBird) { SND.chirp(); if (Math.random() < 0.4) SND.chirp(0.5); G.nextBird = t + rnd(7, 16); }
+  }
+  if (G.trans) updateTransition(dt);
+  if (G.peek) {
+    const pk = G.peek; pk.t += dt; const e = easeOut(clamp(pk.t / 0.9, 0, 1));
+    pk.paper.x = lerp(pk.fromX, pk.tx, e) + Math.sin(t * 1.3) * 0.05; pk.paper.y = lerp(pk.fromY, pk.ty, e);
+    pk.paper.ang = lerp(-0.5, pk.angT, e) + Math.sin(t * 2.2) * 0.02 + Math.sin(t * 3.7) * 0.008;
+    pk.paper.lift = 0.35 + 0.15 * Math.sin(t * 2.2);
+  }
+  // 動き
+  let slideV = 0;
+  for (const p of G.pieces) {
+    if (p.motion) {
+      const m = p.motion; m.t += dt;
+      if (m.t < 0) continue;
+      const tau = clamp(m.t / m.T, 0, 1), e = 1 - (1 - tau) * (1 - tau);
+      p.x = m.fx + (m.tx - m.fx) * e; p.y = m.fy + (m.ty - m.fy) * e;
+      p.rot = m.rot0 + m.spin * e;
+      const v = 2 * m.L / m.T * (1 - tau);
+      if (!p.entering) slideV += v;
+      collide(p, m);
+      if (tau >= 1) {
+        p.x = m.tx; p.y = m.ty; p.motion = null;
+        if (p.entering) { p.entering = false; SND.clink(0.05); }
+        if (m.final && p.slot && !p.slot.filled && hyp(p.x - p.slot.x, p.y - p.slot.y) < 0.05) settle(p);
+      }
+    }
+    p.ox *= Math.exp(-dt * 7); p.oy *= Math.exp(-dt * 7);
+    if (p.held === null) { p.hx *= Math.exp(-dt * 18); p.hy *= Math.exp(-dt * 18); }
+    if (p.glint > 0) p.glint = Math.max(0, p.glint - dt * 1.4);
+    if (p.pulse > 0) p.pulse = Math.max(0, p.pulse - dt * 3.2);
+    if (p.wob > 0) { p.wob = Math.max(0, p.wob - dt * 1.8); p.wobPh += dt * 22; }
+    if (p.hintGlow > 0) p.hintGlow = Math.max(0, p.hintGlow - dt * 0.9);
+  }
+  relax(dt);
+  SND.setSlide(slideV * 0.004);
+  for (const s of G.slots) { if (s.glow > 0) s.glow = Math.max(0, s.glow - dt * 0.9); if (s.hint > 0) s.hint = Math.max(0, s.hint - dt * 0.7); }
+  // 手が止まっている時の、さりげない合図
+  if (!G.trans && G.completeT < 0 && t > G.nextHint && !G.pieces.some(p => p.motion || p.held !== null)) {
+    G.nextHint = t + 6;
+    giveHint();
+  }
+  // ほこり
+  for (const m of G.motes) {
+    m.vx += (Math.random() - 0.5) * 30 * dt + Math.sin(t * 0.2 + m.y * 0.01) * 2 * dt;
+    m.vy += (Math.random() - 0.5) * 30 * dt - 1.2 * dt;
+    m.vx *= Math.exp(-dt * 1.2); m.vy *= Math.exp(-dt * 1.2);
+    m.x += m.vx * dt; m.y += m.vy * dt;
+    if (m.x < -10) m.x = W + 10; if (m.x > W + 10) m.x = -10; if (m.y < -10) m.y = H + 10; if (m.y > H + 10) m.y = -10;
+  }
+  for (let i = G.sparkles.length - 1; i >= 0; i--) { const s = G.sparkles[i]; s.t += dt; if (s.t > s.life) G.sparkles.splice(i, 1); }
+}
+// 重なったまま止まらないよう、そっと押し離す（ガラスどうしは重ならない）
+function relax(dt) {
+  const k = Math.min(1, dt * 9);
+  for (const p of G.pieces) {
+    if (p.settled || p.motion || p.held !== null || p.entering) continue;
+    let mx = 0, my = 0;
+    const push = (ox, oy, lim, w) => {
+      let dx = p.x - ox, dy = p.y - oy; let d = hyp(dx, dy);
+      if (d >= lim) return;
+      if (d < 1e-3) { const a = Math.random() * TAU; dx = Math.cos(a); dy = Math.sin(a); d = 1; }
+      mx += dx / d * (lim - d) * w; my += dy / d * (lim - d) * w;
+    };
+    for (const o of G.pieces) {
+      if (o === p || (o.motion && !o.settled)) continue;
+      if (o.settled) push(o.slot.x + o.ox, o.slot.y + o.oy, 2.02, 1);
+      else push(o.x, o.y, 2.02, 0.5);
+    }
+    for (const sl of G.slots) if (!sl.filled) push(sl.x, sl.y, 2.05, 1);
+    if (mx || my) {
+      p.x = clamp(p.x + mx * k, -BX, BX); p.y = clamp(p.y + my * k, -BY, BY);
+    }
+  }
+}
+function collide(p, m) {
+  for (const o of G.pieces) {
+    if (o === p || o.motion && o.motion.t >= 0) continue;
+    const ox = o.settled ? o.slot.x : o.x, oy = o.settled ? o.slot.y : o.y;
+    const dx = ox + o.ox - p.x, dy = oy + o.oy - p.y; const d = hyp(dx, dy);
+    if (d < 1.9 && d > 1e-4) {
+      const ov = 1.96 - d, nx = dx / d, ny = dy / d;
+      if (o.settled) { o.ox += nx * ov; o.oy += ny * ov; }
+      else if (!o.entering) {
+        // ぶつかられた方は、押された向きにすべっていく（カチン）
+        o.x += nx * ov; o.y += ny * ov;
+        const push = 0.9 + Math.min(2.5, (m.L / m.T) * 0.12);
+        const tx = clamp(o.x + nx * push, -BX, BX), ty = clamp(o.y + ny * push, -BY, BY);
+        if (o.slot && o.slot.reservedBy === o) { o.slot.reservedBy = null; o.slot = null; }
+        startMotion(o, tx, ty, false, false, 0);
+      }
+      SND.clink(0.1);
+    }
+  }
+}
+function giveHint() {
+  // 入れられるおはじきを一つ、きらっとさせる
+  let best = null, bd = 1e9, bslot = null;
+  for (const p of G.pieces) {
+    if (p.settled || p.motion) continue;
+    const el = eligibleSlots(p, false);
+    for (const s of el) { const d = hyp(s.x - p.x, s.y - p.y); if (d < bd) { bd = d; best = p; bslot = s; } }
+  }
+  if (!best) return;
+  best.hintGlow = 1; best.wob = 0.6; best.wobPh = 0; best.glint = 0.9;
+  bslot.hint = 1.2;
+}
+
+// =====================================================================
+//  ループ
+// =====================================================================
+let last = performance.now();
+function frame(now) {
+  let dt = (now - last) / 1000; last = now;
+  if (!(dt > 0)) dt = 0.016; dt = Math.min(dt, 0.05);
+  update(dt);
+  render();
+  requestAnimationFrame(frame);
+}
+let resizeTimer = null;
+window.addEventListener('resize', () => {
+  clearTimeout(resizeTimer);
+  resizeTimer = setTimeout(() => {
+    layout();
+    // 画面の形が変わったら、はみ出したおはじきを空いている所へすべらせる
+    const moved = [], keep = [];
+    for (const p of G.pieces) {
+      if (p.settled) { keep.push({ x: p.x, y: p.y }); continue; }
+      if (p.motion) { p.motion.tx = clamp(p.motion.tx, -BX, BX); p.motion.ty = clamp(p.motion.ty, -BY, BY); keep.push({ x: p.motion.tx, y: p.motion.ty }); continue; }
+      if (Math.abs(p.x) > BX || Math.abs(p.y) > BY) moved.push(p); else keep.push({ x: p.x, y: p.y });
+    }
+    if (moved.length) {
+      const pos = scatterPositions(moved.length, keep);
+      moved.forEach((p, i) => {
+        p.x = clamp(p.x, -BX - 1, BX + 1); p.y = clamp(p.y, -BY - 1, BY + 1);
+        if (p.slot && p.slot.reservedBy === p) p.slot.reservedBy = null;
+        p.slot = null; startMotion(p, pos[i].x, pos[i].y, false, false, i * 0.06);
+      });
+    }
+    if (G.peek) {
+      const pk = G.peek, pat = pk.paper.pat, ex = W / (2 * R), ey = H / (2 * R);
+      pk.tx = ex - pat.pw * 0.12; pk.ty = ey - pat.ph * 0.08; pk.fromX = ex + pat.pw * 0.75; pk.fromY = ey + pat.ph * 0.6;
+    }
+  }, 180);
+});
+document.addEventListener('visibilitychange', () => { last = performance.now(); });
+
+layout();
+setupPattern(0, null, 0.2);
+G.lastInput = 0; G.nextHint = 10;
+requestAnimationFrame(frame);
+
+// テスト用のつまみ（画面には何も出ない）
+G._api = { update, setupPattern, distField, findApproach, waitPoint, obstaclesFor, assignSlot, flick, planMove, eligibleSlots, completable, reachable, PATS, get R() { return R; }, get CX() { return CX; }, get CY() { return CY; }, sunAmount, startTransition, showPeek };
+})();
+</script>
+</body>
+</html>
